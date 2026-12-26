@@ -9,13 +9,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::Memory::{
-    UnmapViewOfFile2, VirtualAlloc2, VirtualAllocEx, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE,
+    UnmapViewOfFile2, VirtualAlloc2, VirtualAllocEx, VirtualUnlockEx, FILE_MAP_READ,
+    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
 };
+use windows_sys::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 
 // The system calls that read and write another process's memory. ReadProcessMemory and
 // WriteProcessMemory end in them too, but the latter first looks at and changes the pages'
@@ -237,6 +238,21 @@ impl Peer {
         // SAFETY: the call changes the peer alone, whose code finds a page that is not there. Where
         // no view begins it changes nothing.
         unsafe { UnmapViewOfFile2(self.process, view, MEM_PRESERVE_PLACEHOLDER) != 0 }
+    }
+
+    pub(crate) fn rest(&self, address: u64, len: usize) {
+        // Unlocking pages that are not locked takes them out of the peer's working set. The call then
+        // says that they were not locked, which is no failure here.
+        // SAFETY: the call changes only which pages the peer holds: they stay readable to it, and keep
+        // their contents.
+        unsafe { VirtualUnlockEx(self.process, address as *const c_void, len) };
+    }
+
+    pub(crate) fn worked(&self) -> Option<u64> {
+        let mut cycles = 0;
+        // SAFETY: the call writes one number to `cycles`.
+        let said = unsafe { QueryProcessCycleTime(self.process, &mut cycles) };
+        (said != 0).then_some(cycles)
     }
 
     pub(crate) fn commit(&self, address: u64, len: usize) -> Result<()> {

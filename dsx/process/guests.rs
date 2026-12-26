@@ -517,6 +517,11 @@ pub trait Process: Send + Sync + 'static {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 
+    /// Has the process hold no page of the kernel's memory until it touches it again, on a host that has
+    /// the memory of a freed page back only once nobody holds it. The process keeps every piece it
+    /// was given, and does not run for this. One that did not run since the last time holds none.
+    fn rest_pieces(&self) {}
+
     /// Whether the process has the piece of `pool` at `piece` as it is now.
     fn holds_piece(&self, _pool: &Pool, _piece: u64) -> bool {
         true
@@ -2109,7 +2114,12 @@ impl<H: Host> Guests<H> {
     ///
     /// Asked for while that goes on, it is done once more after it, however often it was asked for,
     /// unless the user opened an app by then ([`Guests::opens`]).
-    pub fn rest(&'static self) {
+    ///
+    /// `frees` has the kernel free what it does not use. It is called once no process holds a page of the
+    /// kernel's memory any more ([`Process::rest_pieces`]): where the kernel's code runs in the
+    /// processes, each of them holds what that code touched there, and the host would keep the memory
+    /// of what the kernel frees for as long.
+    pub fn rest(&'static self, frees: fn()) {
         {
             let mut round = locked(&self.letting_go);
             if *round != Round::Over {
@@ -2121,7 +2131,7 @@ impl<H: Host> Guests<H> {
         // Whoever gives the kernel its orders also takes its power away, and a process that does
         // not listen is not to hold that up.
         let asks = move || loop {
-            self.rest_once();
+            self.rest_once(frees);
             let mut round = locked(&self.letting_go);
             if *round != Round::GoesAndAgain {
                 *round = Round::Over;
@@ -2134,11 +2144,20 @@ impl<H: Host> Guests<H> {
             .spawn(asks);
         if let Err(why) = asked {
             *locked(&self.letting_go) = Round::Over;
+            frees();
             eprintln!("the guest's processes keep the pages of files they read: {why}");
         }
     }
 
-    fn rest_once(&'static self) {
+    fn rest_once(&'static self, frees: fn()) {
+        let spaces: Vec<_> = self.held().spaces.values().cloned().collect();
+        for space in spaces {
+            let guest = locked(&space).guest.clone();
+            if let Some(guest) = guest {
+                guest.rest_pieces();
+            }
+        }
+        frees();
         if let Some(memory) = self.memory.get() {
             H::rest(memory);
         }
@@ -5923,6 +5942,8 @@ mod tests {
         let_go: Arc<AtomicU64>,
         /// How many of the processes do so now, and the most that did at once.
         at_once: Arc<Mutex<(u64, u64)>>,
+        /// Counts how often the processes were made to hold no page of the kernel's memory.
+        rests: Option<&'static AtomicU64>,
         /// How long each of its threads ran.
         ran: AtomicU64,
         /// What it keeps until it has ended. `None` for one that has.
@@ -5962,6 +5983,12 @@ mod tests {
     }
 
     impl Process for NoProcess {
+        fn rest_pieces(&self) {
+            if let Some(rests) = self.rests {
+                rests.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         fn held(&self) -> std::io::Result<Vec<file::Held>> {
             drop(locked(&self.silent));
             let gone = std::io::ErrorKind::BrokenPipe;
@@ -6317,10 +6344,10 @@ mod tests {
         };
         let quiet = locked(&silent);
         // It returns while the first process does not answer, and those behind it have their turn.
-        guests.rest();
+        guests.rest(|| ());
         until([0, 1, 1, 1]);
         // The next time that one is not told again: it still has to answer the first time.
-        guests.rest();
+        guests.rest(|| ());
         until([0, 2, 2, 2]);
         assert_eq!(locked(&guests.not_through).len(), 1);
         assert_eq!(locked(&at_once).1, 1);
@@ -6331,9 +6358,35 @@ mod tests {
             assert!(began.elapsed() < Duration::from_secs(20));
             std::thread::yield_now();
         }
-        guests.rest();
+        guests.rest(|| ());
         until([2, 3, 3, 3]);
         assert_eq!(*locked(&at_once), (0, 1));
+    }
+
+    /// The host has the memory of what the kernel frees back only once no process holds it.
+    #[test]
+    fn nfr1_no_process_holds_the_kernels_memory_as_the_kernel_frees_what_it_does_not_use() {
+        static RESTS: AtomicU64 = AtomicU64::new(0);
+        static BEFORE: AtomicU64 = AtomicU64::new(u64::MAX);
+        let guests: &'static _ = Box::leak(Box::new(Guests::with_host(NoHost)));
+        guests.begin(&Arc::new(Pool::create(4 * VIEW).unwrap()));
+        for _ in 0..3 {
+            let space = guests.space(guests.open(0, 1).unwrap()).unwrap();
+            locked(&space).guest = Some(Arc::new(NoProcess {
+                holds: Some(Vec::new()),
+                rests: Some(&RESTS),
+                ..NoProcess::default()
+            }));
+        }
+        // A space whose program has not started yet has no process.
+        guests.open(0, 1).unwrap();
+        guests.rest(|| BEFORE.store(RESTS.load(Ordering::Relaxed), Ordering::Relaxed));
+        let began = std::time::Instant::now();
+        while *locked(&guests.letting_go) != Round::Over {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::yield_now();
+        }
+        assert_eq!(BEFORE.load(Ordering::Relaxed), 3);
     }
 
     /// What the processes read between two words of the host is not to stay because the round for the
@@ -6361,16 +6414,16 @@ mod tests {
         };
         // The process is at it when the word comes twice more: one round more is for both.
         let quiet = locked(&silent);
-        guests.rest();
-        guests.rest();
-        guests.rest();
+        guests.rest(|| ());
+        guests.rest(|| ());
+        guests.rest(|| ());
         assert_eq!(*locked(&guests.letting_go), Round::GoesAndAgain);
         drop(quiet);
         assert_eq!(until_over(), 2);
         // An app that was opened meanwhile keeps what it reads.
         let quiet = locked(&silent);
-        guests.rest();
-        guests.rest();
+        guests.rest(|| ());
+        guests.rest(|| ());
         guests.opens(Some("com.example.app"));
         drop(quiet);
         assert_eq!(until_over(), 3);

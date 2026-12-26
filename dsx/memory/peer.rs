@@ -117,6 +117,25 @@ impl Peer {
         self.0.take_view(address)
     }
 
+    /// Has the peer hold no page of what it has mapped in the `len` bytes from `address`, one view of a
+    /// section, until it touches it again. The view stays, and what is in the pages.
+    ///
+    /// None of the peer's threads runs for it, so one that sleeps goes on sleeping. The host has the memory
+    /// of a page that this process discards back at once then, and otherwise only when the peer lets go
+    /// of it too: a page that several processes touched is each one's.
+    #[cfg(windows)]
+    pub fn rest(&self, address: u64, len: u64) {
+        self.0.rest(address, len as usize)
+    }
+
+    /// How much the peer has worked, as the host counts it. The same number twice says that none of its
+    /// threads ran between, so it holds no page that it did not hold before. `None` when the host does not
+    /// say.
+    #[cfg(windows)]
+    pub fn worked(&self) -> Option<u64> {
+        self.0.worked()
+    }
+
     /// Has the peer's pages from `address` for `len` bytes, inside a reservation, be there. Those
     /// that were read as zeros; those that were keep what is in them.
     #[cfg(windows)]
