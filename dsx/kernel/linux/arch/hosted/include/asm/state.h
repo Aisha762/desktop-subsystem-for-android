@@ -2,8 +2,18 @@
 #ifndef _ASM_HOSTED_STATE_H
 #define _ASM_HOSTED_STATE_H
 
+#include <linux/types.h>
+
+#include <asm/host.h>
+
 struct mm_struct;
 struct task_struct;
+
+/* Whether a process of that state goes as fast as those the user notices. */
+static inline bool hosted_in_front(unsigned long state)
+{
+	return state == HOSTED_STATE_FRONT || state == HOSTED_STATE_UNSEEN;
+}
 
 /* Tells the host what the guest thinks of the process of an address space (mm/state.c). */
 #ifdef CONFIG_HOSTED_PROCESS_STATES

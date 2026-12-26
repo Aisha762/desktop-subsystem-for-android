@@ -59,6 +59,8 @@ pub struct Guest {
     /// the kernel's memory, and once it last held none of the files it reads.
     rested: AtomicU64,
     rested_files: AtomicU64,
+    /// How far its own memory was put away.
+    away: Mutex<Away>,
     /// Counts the process among those the kernel let go of from when this goes until it ended.
     _left: Option<LetGo>,
     /// The process lives while this does: it ends when the kernel's side drops it, and when
@@ -122,6 +124,16 @@ impl Ending {
 
 /// The kernel's hold on a process, for the count of those it let go of.
 struct LetGo(Arc<Ending>);
+
+/// How far a process's own memory was put away.
+#[derive(Default)]
+struct Away {
+    /// Where to go on, 0 to begin.
+    at: u64,
+    /// What it had worked as the round that is under way began, and as the last whole one did.
+    began: Option<u64>,
+    worked: Option<u64>,
+}
 
 impl Drop for LetGo {
     fn drop(&mut self) {
@@ -552,6 +564,7 @@ impl Waiting {
             pieces: Mutex::new(pieces),
             rested: AtomicU64::new(0),
             rested_files: AtomicU64::new(0),
+            away: Mutex::default(),
             _left: None,
             _tie: self.tie,
             control: Controls::new(self.control, self.watch.child().clone()),
@@ -1001,6 +1014,24 @@ impl crate::guests::Process for Guest {
         // What it had worked before: whatever it touched meanwhile is let go of the next time.
         self.rested.store(worked.unwrap_or(0), Ordering::Relaxed);
         pieces.len()
+    }
+
+    fn put_away(&self, most: u64) -> Result<u64> {
+        let worked = self.peer.worked();
+        let mut away = self.away.lock().unwrap_or_else(|held| held.into_inner());
+        if away.at == 0 {
+            if worked.is_some() && worked == away.worked {
+                return Ok(0);
+            }
+            away.began = worked;
+        }
+        let (gone, next) = self.peer.put_away(away.at, most)?;
+        away.at = next.unwrap_or(0);
+        if next.is_none() {
+            // What it had worked as this began: it may have touched some of it again meanwhile.
+            away.worked = away.began;
+        }
+        Ok(gone)
     }
 
     fn let_go(&self) -> bool {

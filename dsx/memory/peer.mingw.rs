@@ -1,17 +1,23 @@
 //! Handing a handle to another process on Windows: a duplicate made straight into the other
 //! process's handle table.
 
+use crate::PAGE;
 use std::ffi::c_void;
 use std::io::{Error, ErrorKind, Result};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, HANDLE,
+    CloseHandle, DuplicateHandle, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS,
+    ERROR_INVALID_PARAMETER, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
 use windows_sys::Win32::System::Memory::{
-    UnmapViewOfFile2, VirtualAlloc2, VirtualAllocEx, VirtualUnlockEx, FILE_MAP_READ,
-    FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+    UnmapViewOfFile2, VirtualAlloc2, VirtualAllocEx, VirtualQueryEx, VirtualUnlockEx,
+    FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_READWRITE,
+};
+use windows_sys::Win32::System::ProcessStatus::{
+    K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
@@ -37,6 +43,19 @@ extern "system" {
         size: usize,
         done: *mut usize,
     ) -> i32;
+}
+
+/// How many pages the host is asked about at once.
+const LOOKS: usize = 512;
+
+/// Whether the page is in memory for the process that was asked about alone, and may leave it.
+fn is_own(look: &PSAPI_WORKING_SET_EX_INFORMATION) -> bool {
+    const VALID: usize = 1;
+    const SHARED: usize = 1 << 15;
+    const LOCKED: usize = 1 << 22;
+    // SAFETY: every form of the union is the same bits.
+    let flags = unsafe { look.VirtualAttributes.Flags };
+    flags & (VALID | SHARED | LOCKED) == VALID
 }
 
 pub(crate) struct Peer {
@@ -246,6 +265,64 @@ impl Peer {
         // SAFETY: the call changes only which pages the peer holds: they stay readable to it, and keep
         // their contents.
         unsafe { VirtualUnlockEx(self.process, address as *const c_void, len) };
+    }
+
+    pub(crate) fn put_away(&self, from: u64, most: u64) -> Result<(u64, Option<u64>)> {
+        let mut looks = vec![PSAPI_WORKING_SET_EX_INFORMATION::default(); LOOKS];
+        let (mut at, mut gone) = (from, 0);
+        loop {
+            let mut region = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: the call writes one structure of the size it is told.
+            let said = unsafe {
+                VirtualQueryEx(
+                    self.process,
+                    at as *const c_void,
+                    &mut region,
+                    size_of_val(&region),
+                )
+            };
+            if said == 0 {
+                // Past the last address, or the peer is gone.
+                let why = Error::last_os_error();
+                return match why.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    true => Ok((gone, None)),
+                    false => Err(why),
+                };
+            }
+            let end = region.BaseAddress as u64 + region.RegionSize as u64;
+            let there =
+                region.State == MEM_COMMIT && region.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+            while there && at < end {
+                if gone >= most {
+                    return Ok((gone, Some(at)));
+                }
+                let pages = ((end - at).min(most - gone).div_ceil(PAGE) as usize).min(LOOKS);
+                let looks = &mut looks[..pages];
+                for (page, look) in looks.iter_mut().enumerate() {
+                    look.VirtualAddress = (at + page as u64 * PAGE) as *mut c_void;
+                }
+                // SAFETY: the call reads and writes these structures alone.
+                let said = unsafe {
+                    K32QueryWorkingSetEx(
+                        self.process,
+                        looks.as_mut_ptr().cast(),
+                        size_of_val(looks) as u32,
+                    )
+                };
+                if said == 0 {
+                    return Err(Error::last_os_error());
+                }
+                for run in looks.chunk_by(|one, next| is_own(one) == is_own(next)) {
+                    if is_own(&run[0]) {
+                        let bytes = run.len() as u64 * PAGE;
+                        self.rest(run[0].VirtualAddress as u64, bytes as usize);
+                        gone += bytes;
+                    }
+                }
+                at += pages as u64 * PAGE;
+            }
+            at = end;
+        }
     }
 
     pub(crate) fn worked(&self) -> Option<u64> {

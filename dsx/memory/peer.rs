@@ -128,6 +128,17 @@ impl Peer {
         self.0.rest(address, len as usize)
     }
 
+    /// Has the host put away up to `most` bytes of what the peer alone has in the computer's memory: its own
+    /// pages, from `from` on. The peer keeps them with what is in them, and has one back as it touches it.
+    /// Pages that others may have too stay, and those that are locked.
+    ///
+    /// Returns how many bytes went, and where to go on when there may be more. None of the peer's threads
+    /// runs for it.
+    #[cfg(windows)]
+    pub fn put_away(&self, from: u64, most: u64) -> Result<(u64, Option<u64>)> {
+        self.0.put_away(from, most)
+    }
+
     /// How much the peer has worked, as the host counts it. The same number twice says that none of its
     /// threads ran between, so it holds no page that it did not hold before. `None` when the host does not
     /// say.
