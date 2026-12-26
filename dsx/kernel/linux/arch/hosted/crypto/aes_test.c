@@ -25,6 +25,8 @@
 #include <linux/smp.h>
 #include <linux/string.h>
 
+#include "../../../crypto/internal.h"
+
 #include <asm/vectors.h>
 #ifdef CONFIG_HOSTED_X86_64
 #include "../../x86/include/asm/cpufeatures.h"
@@ -154,6 +156,55 @@ static u64 __init page_takes(struct crypto_sync_skcipher *with, struct page *pag
 	return div_u64(ktime_get_ns() - began, PAGES);
 }
 
+#ifdef CONFIG_CRYPTO_SELFTESTS
+static u64 tests_began __initdata;
+
+/* Right before the crypto API begins with the tests of all that was registered, in its own late_initcall(). */
+static int __init tests_begin(void)
+{
+	tests_began = ktime_get_ns();
+	return 0;
+}
+late_initcall(tests_begin);
+
+/* An algorithm that is being tested, held, or NULL. */
+static struct crypto_larval *__init is_tested(void)
+{
+	struct crypto_larval *found = NULL;
+	struct crypto_alg *alg;
+
+	down_read(&crypto_alg_sem);
+	list_for_each_entry(alg, &crypto_alg_list, cra_list) {
+		if (crypto_is_larval(alg) && crypto_is_test_larval((struct crypto_larval *)alg)) {
+			found = (struct crypto_larval *)crypto_alg_get(alg);
+			break;
+		}
+	}
+	up_read(&crypto_alg_sem);
+	return found;
+}
+
+/*
+ * The crypto API's own tests run in threads. Waits until all are over, however long one takes, and says how long
+ * that was. Who asks for an algorithm meanwhile gives it up after a minute, and has nobody use it.
+ */
+static void __init tests_end(void)
+{
+	struct crypto_larval *larval;
+
+	while ((larval = is_tested())) {
+		wait_for_completion(&larval->completion);
+		crypto_alg_put(&larval->alg);
+	}
+	pr_info("hosted_aes: the crypto API's own tests took %llu ms\n",
+		div_u64(ktime_get_ns() - tests_began, NSEC_PER_MSEC));
+}
+#else
+static void __init tests_end(void)
+{
+}
+#endif
+
 static int __init aes_test(void)
 {
 	bool has = has_instructions();
@@ -164,6 +215,7 @@ static int __init aes_test(void)
 	unsigned int i;
 	u8 key[KEY];
 
+	tests_end();
 	for (i = 0; i < KEY; i++)
 		key[i] = i * 3 + 1;
 	in_c = crypto_alloc_sync_skcipher("xts(ecb(aes-generic))", 0, 0);
