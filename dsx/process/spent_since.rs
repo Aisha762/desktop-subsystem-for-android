@@ -8,7 +8,7 @@
 //! The guest asks as well, with a line in its kernel's messages ([`Marks`]): how far its start is
 //! only the guest knows.
 
-use dsx_syscall::channel::counts::{Counts, Sum, Work, KINDS, LENGTHS};
+use dsx_syscall::channel::counts::{Counts, Sum, Why, Work, KINDS, LENGTHS};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -560,6 +560,21 @@ impl std::fmt::Display for Told<'_> {
             us(Work::Locked),
             count(Work::Same),
         )?;
+        for (why, name) in Why::ALL {
+            let passes = counts.passes(why);
+            if passes.times != 0 {
+                write!(
+                    to,
+                    ", for {name} {} passes with {} changes in {} us ({} with one, {} that others \
+                     were told of)",
+                    passes.times,
+                    passes.changes,
+                    passes.took / 1000,
+                    passes.single,
+                    passes.told
+                )?;
+            }
+        }
         // Only what there was: most threads did few of these.
         for (name, times, took) in [
             ("attached", Work::Attached, Work::Attaching),
@@ -736,6 +751,7 @@ mod tests {
             assert!(said.contains(part), "{said}");
         }
     }
+    use dsx_syscall::channel::counts::Passes;
     use dsx_syscall::{Call, Channel, Request};
     use std::sync::Arc;
 
@@ -851,6 +867,15 @@ mod tests {
         channel.did(Work::PieceBehind, 3);
         channel.did(Work::PieceFirstNear, 1);
         channel.did(Work::LeftStopped, 1);
+        let passes = Passes {
+            times: 1,
+            changes: 6,
+            took: 9_000,
+            single: 0,
+            told: 1,
+        };
+        channel.passed(Why::Touched, passes);
+        channel.passed(Why::Touched, passes);
         let second = since.say(vec![(5, 1234, channel.counts())], names);
         assert!(second.contains("calls 4 "), "{second}");
         assert!(second.contains("its code 0 runs 3000 us"), "{second}");
@@ -874,6 +899,13 @@ mod tests {
             second.contains(" 0 times by itself, 1 stopped and 0 without a piece,"),
             "{second}"
         );
+        assert!(
+            second.contains(
+                ", for a touch 2 passes with 12 changes in 18 us (0 with one, 2 that others were told of)"
+            ),
+            "{second}"
+        );
+        assert!(!second.contains("for a call"), "{second}");
         assert!(!second.contains("runs of 100 ms"), "{second}");
         assert!(!second.contains("views made"), "{second}");
         assert!(second.contains(", 1 waited "), "{second}");

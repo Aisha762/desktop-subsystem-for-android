@@ -882,7 +882,10 @@ fn run(
                     let applied = asked.apply_as_it_is(clock());
                     asked.compartment.fold();
                     match applied {
-                        Ok(passed) => passed.tell(&told),
+                        Ok(passed) => {
+                            spent::because(spent::For::Aside);
+                            passed.tell(&told)
+                        }
                         Err(error) => asked.fails(error),
                     }
                 }
@@ -928,6 +931,7 @@ fn control_loop(starts: &Arc<Process>, control: &Channel) -> ! {
             // The kernel took something away while a thread of the process runs its code.
             // The thread is taken out of the compartment to forget it, and goes on.
             Some(Reply::Apply) => starts.apply().map(|passed| {
+                spent::because(spent::For::Aside);
                 passed.tell(control);
                 control.request(Request::Applied);
             }),
@@ -1120,6 +1124,7 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
     loop {
         // The kernel's process is gone: there is nothing this process can do alone.
         let kind = Asked::of(&request);
+        let for_piece = matches!(request, Request::Piece { .. });
         let asked = clock();
         let reply = channel.request_or_after(request, LONG, &rest);
         spent.waited(kind, asked);
@@ -1159,6 +1164,10 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
         // already changed.
         if matches!(reply, Reply::Apply) || !process.caught_up() {
             let applying = clock();
+            spent::because(spent::For::Answer {
+                piece: for_piece,
+                asked: matches!(reply, Reply::Apply),
+            });
             process.apply()?.tell(channel);
             spent.applied(applying);
             spent::cycled(channel, spent::On::Applying);
@@ -1327,6 +1336,7 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
                         process.stays_out();
                     }
                     spent::repeated(channel, thread, &exit);
+                    spent::because(spent::For::Exit(&exit));
                     inside.left(process, channel, thread, exit)?
                 }
                 Next::Left(exit) => break process.told(registers::request(thread, exit)?),
