@@ -35,6 +35,7 @@ use dsx_syscall::channel::{Channels, Frame, Socket};
 use dsx_syscall::pass::{may_be_given, opened_within, Descriptors, Filters, DESCRIPTORS_LEN};
 use dsx_syscall::trap::{self, Waiting};
 use dsx_syscall::{Channel, Request};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result};
@@ -236,6 +237,23 @@ fn spawned(command: &mut Command) -> Result<Child> {
         return Err(error);
     }
     Ok(child)
+}
+
+/// What the process `pid` runs and has mapped at `at`, in the host's words, for a message.
+fn mapped_at(pid: libc::pid_t, at: u64) -> String {
+    let runs = std::fs::read_link(format!("/proc/{pid}/exe"));
+    let maps = match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+        Ok(maps) => maps,
+        Err(error) => return format!("no word of its memory ({error})"),
+    };
+    let has = |line: &&str| {
+        let mut ends = (line.split(' ').next().unwrap_or_default().split('-'))
+            .map(|end| u64::from_str_radix(end, 16).unwrap_or_default());
+        let (from, to) = (ends.next(), ends.next());
+        from.is_some_and(|from| from <= at) && to.is_some_and(|to| at < to)
+    };
+    let line = maps.lines().find(has).unwrap_or("nothing");
+    format!("{line}, of {} mappings of {runs:?}", maps.lines().count())
 }
 
 /// The process `pid` ended, which nobody had it do.
@@ -606,6 +624,54 @@ impl Guest {
             read: &|at, into| self.peer.read(at, into).is_ok(),
             write: &|at, bytes| self.peer.write(at, bytes).is_ok(),
         })
+    }
+
+    /// Gives the thread on `thread`, which waits and whose own pages are `pages`, the extended state
+    /// `state`. Whether it has it. The log has what was in the way, as the kernel ends the process then: which
+    /// read or write failed and why, or, with none, what the frame and the state begin with.
+    fn give_extended(&self, thread: &Channel, pages: Range<u64>, state: &[u8]) -> bool {
+        let failed = Cell::new(None);
+        let note = |what: &'static str, at: u64, len: usize, done: Result<()>| {
+            done.map_err(|error| failed.set(Some((what, at, len, error))))
+                .is_ok()
+        };
+        let stands = thread.stands();
+        let given = Waiting {
+            stands,
+            pages: pages.clone(),
+            read: &|at, into| note("read", at, into.len(), self.peer.read(at, into)),
+            write: &|at, bytes| note("written", at, bytes.len(), self.peer.write(at, bytes)),
+        }
+        .set_extended(state);
+        // One that the kernel ends is asked for nothing more, and takes nothing.
+        if given || self.said.load(Ordering::Acquire) {
+            return given;
+        }
+        let begins = |bytes: &[u8]| format!("{:02x?}", &bytes[..bytes.len().min(24)]);
+        let why = match failed.take() {
+            Some((what, at, len, error)) => {
+                // By the process's number, where the first way goes by its memory as it was opened.
+                let mut byte = [0];
+                let again = self.peer.read_allowed(at, &mut byte).err();
+                format!(
+                    "{len:#x} bytes at {at:#x} could not be {what}: {error}; by the process's number: \
+                     {again:?}; there is {}",
+                    mapped_at(self.pid, at)
+                )
+            }
+            None => format!(
+                "its frame at {:#x}, among its pages {pages:#x?}, does not take {:#x} bytes that \
+                 begin with {}",
+                stands[0],
+                state.len(),
+                begins(state)
+            ),
+        };
+        eprintln!(
+            "a thread of the host process {} did not take its registers: {why}",
+            self.pid
+        );
+        false
     }
 
     /// Starts `program`, the host process of a guest process, as `begin` says. `asked` is called
@@ -1243,7 +1309,7 @@ impl crate::guests::Process for Guest {
     }
 
     fn set_extended(&self, thread: &Channel, pages: Range<u64>, state: &[u8]) -> bool {
-        self.waiting(thread, pages, |it| it.set_extended(state))
+        self.give_extended(thread, pages, state)
     }
 
     #[cfg(feature = "settle-dump")]
@@ -1634,6 +1700,22 @@ mod tests {
         }
         // SAFETY: as above, and nothing uses it any more.
         unsafe { libc::munmap(mine, PAGE as usize) };
+    }
+
+    /// What a message says of a process's memory: what it runs, and the mapping of the address or that
+    /// there is none.
+    #[test]
+    fn nfr5_a_message_says_what_a_process_has_at_an_address() {
+        let pid = std::process::id() as libc::pid_t;
+        let here = 0u8;
+        let said = mapped_at(pid, &raw const here as u64);
+        let own = std::fs::read_link("/proc/self/exe").unwrap();
+        assert!(
+            said.contains("rw") && said.contains(own.to_str().unwrap()),
+            "{said}"
+        );
+        assert!(mapped_at(pid, 0).starts_with("nothing, of "));
+        assert!(mapped_at(0, 0).starts_with("no word of its memory"));
     }
 
     /// The queue of a process that ended by itself is the kernel's again by its end, whoever still

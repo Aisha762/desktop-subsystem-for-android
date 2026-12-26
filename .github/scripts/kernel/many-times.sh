@@ -19,7 +19,7 @@ for at in $(seq "$often"); do
   else
     failed=$((failed + 1))
     echo "== run $at failed"
-    grep -a -E "traced: (a|one|the) |cannot run a thread|ended by itself|as it could not|: (there are no addresses|it did not begin|it has not taken)|exitcode=" "$said/$at.txt" |
+    grep -a -E "traced: (a|one|the) |cannot run a thread|ended by itself|did not take its registers|as it could not|: (there are no addresses|it did not begin|it has not taken)|exitcode=" "$said/$at.txt" |
       grep -a -v "exitcode=0x00000700" | sort | uniq -c | head -n 12 || true
     tail -n 2 "$said/$at.txt"
   fi
