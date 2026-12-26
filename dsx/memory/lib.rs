@@ -79,6 +79,9 @@ pub mod slots;
 #[cfg(target_os = "linux")]
 #[path = "small.linux.rs"]
 mod small;
+#[cfg_attr(windows, path = "soon.mingw.rs")]
+#[cfg_attr(unix, path = "soon.posix.rs")]
+mod soon;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod space;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -91,7 +94,7 @@ pub use attach::{Attach, Memory, Step};
 #[cfg(target_os = "linux")]
 pub use calls::{Calls, Empties, Shows};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub use changes::{Changes, Taken};
+pub use changes::{Changes, Opens, Taken};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use code::{CodeFile, CodePages};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

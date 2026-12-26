@@ -50,7 +50,12 @@ void hosted_space_alone(struct vm_area_struct *vma, unsigned long address);
  * of the address space.
  */
 void hosted_space_mapped(struct mm_struct *mm, const struct hosted_mapped *mapped);
-/* The last page of a run is there: the host is told of them all. */
+/*
+ * The host is told of the pages of a run that came so far, by a caller that holds the lock of the address
+ * space.
+ */
+void hosted_run_tell(struct mm_struct *mm, struct hosted_run *run);
+/* The last page of a run is there: the host is told of them all, and what is left of its pages is free. */
 void hosted_run_end(struct mm_struct *mm, struct hosted_run *run);
 
 /*
@@ -71,7 +76,7 @@ bool hosted_space_shown(struct vm_area_struct *vma, unsigned long address);
 bool hosted_space_empty(struct mm_struct *mm, unsigned long start, unsigned long end);
 
 /* The kernel's code may change a program's tables in the program's compartment (asm/tlb.h). */
-#if defined(CONFIG_HOSTED_X86_64) && defined(CONFIG_HOSTED_LOCK_WAIT)
+#if defined(CONFIG_HOSTED_DOOR) && defined(CONFIG_HOSTED_LOCK_WAIT)
 #define HOSTED_CHANGES_INSIDE
 #endif
 
