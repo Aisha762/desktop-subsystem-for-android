@@ -831,6 +831,11 @@ impl Thread<'_> {
     pub fn left_words(&self, address: u64, code: u64) -> Result<Option<[u64; LEFT_WORDS]>, Error> {
         // One call of the hypervisor's for them all: every call that leaves in the middle comes here.
         let Some(words) = words_of(&self.get(&left_registers())?, address, code) else {
+            #[cfg(feature = "counts")]
+            eprint!(
+                "the last ways of a thread that cannot leave, the oldest first:\n{}",
+                host::trace::said()
+            );
             return Ok(None);
         };
         if let Some(slot) = self.slot {

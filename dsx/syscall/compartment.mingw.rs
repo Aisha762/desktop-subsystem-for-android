@@ -34,6 +34,58 @@ const INVALID_OPCODE: u64 = 6;
 /// The bit of an exit's execution state that says that the processor has an exception yet to go to the
 /// handler of.
 const INTERRUPTION_PENDING: u16 = 1 << 6;
+
+/// The last ways out of a thread and where the host took it, for when it ends with an exception that
+/// nobody can explain, in a build that counts.
+#[cfg(feature = "counts")]
+pub(crate) mod trace {
+    use std::cell::Cell;
+
+    /// One of them, as numbers in the order that [`said`] names.
+    #[derive(Clone, Copy)]
+    pub(super) enum Step {
+        None,
+        /// The processor, the reason, the execution state, where the code was, and its selector.
+        Left(u32, i32, u16, u64, u16),
+        /// What a memory access was: its kind, and the address in the compartment and in the process.
+        Memory(u32, u64, u64),
+        /// The code was to go on in ring 0: the processor, the address, and what
+        /// waited then: the interruption, the event in two halves, the processor's activity and what
+        /// interrupts wait for. Then what waited after that.
+        Taken(u32, u64, [u64; 5], [u64; 5]),
+    }
+
+    const STEPS: usize = 32;
+    thread_local! {
+        static LAST: Cell<([Step; STEPS], usize)> = const { Cell::new(([Step::None; STEPS], 0)) };
+    }
+
+    pub(super) fn note(step: Step) {
+        let (mut last, count) = LAST.get();
+        last[count % STEPS] = step;
+        LAST.set((last, count + 1));
+    }
+
+    /// The calling thread's, the oldest first.
+    pub(crate) fn said() -> String {
+        let (last, count) = LAST.get();
+        let lines = (0..STEPS).filter_map(|at| match last[(count + at) % STEPS] {
+            Step::None => None,
+            Step::Left(index, reason, state, at, selector) => Some(format!(
+                "  processor {index} left for {reason:#x} at {at:#x}, selector {selector:#x}, execution \
+                 state {state:#x}\n"
+            )),
+            Step::Memory(kind, inside, address) => Some(format!(
+                "    memory access {kind:#x} at {inside:#x}, address {address:#x}\n"
+            )),
+            Step::Taken(index, to, was, is) => Some(format!(
+                "  processor {index} taken to {to:#x}: interruption, event, activity and interrupt state \
+                 were {was:x?} and are {is:x?}\n"
+            )),
+        });
+        lines.collect()
+    }
+}
 /// The processor's exceptions, vectors 0 to 31, without the non-maskable interrupt (2).
 const EXCEPTIONS: u64 = 0xFFFF_FFFB;
 const E_NOTIMPL: i32 = 0x8000_4001u32 as i32;
@@ -120,6 +172,27 @@ impl Partition {
         check("WHvResumePartitionTime", unsafe {
             WHvResumePartitionTime(self.handle)
         })
+    }
+
+    /// What waits on processor `index` for its next run, as [`trace::Step::Taken`] has it. All ones for
+    /// what cannot be read.
+    #[cfg(feature = "counts")]
+    fn waiting(&self, index: u32) -> [u64; 5] {
+        let read = |name: WHV_REGISTER_NAME| {
+            let mut value = Aligned(WHV_REGISTER_VALUE::default());
+            // SAFETY: one name and one value, as the call is told, and any 16 bytes are both words.
+            unsafe {
+                let code =
+                    WHvGetVirtualProcessorRegisters(self.handle, index, &name, 1, &mut value.0);
+                (code >= 0).then_some(value.0.Reg128.Anonymous)
+            }
+            .map_or([u64::MAX; 2], |words| [words.Low64, words.High64])
+        };
+        let [interruption, _] = read(WHvRegisterPendingInterruption);
+        let event = read(WHvRegisterPendingEvent);
+        let [activity, _] = read(WHvRegisterInternalActivityState);
+        let [state, _] = read(WHvRegisterInterruptState);
+        [interruption, event[0], event[1], activity, state]
     }
 
     /// Sets one register that is a word.
@@ -630,6 +703,26 @@ unsafe impl partition::Hypervisor for Partition {
             })
         })?;
         self.steps.say();
+        #[cfg(feature = "counts")]
+        {
+            // SAFETY: any bits are a value of it.
+            let state = unsafe { context.VpContext.ExecutionState.AsUINT16 };
+            let (at, selector) = (context.VpContext.Rip, context.VpContext.Cs.Selector);
+            trace::note(trace::Step::Left(
+                index,
+                context.ExitReason,
+                state,
+                at,
+                selector,
+            ));
+            if context.ExitReason == WHvRunVpExitReasonMemoryAccess {
+                // SAFETY: the reason says that this member is filled.
+                let access = unsafe { context.Anonymous.MemoryAccess };
+                // SAFETY: any bits are a value of it.
+                let kind = unsafe { access.AccessInfo.AsUINT32 };
+                trace::note(trace::Step::Memory(kind, access.Gpa, access.Gva));
+            }
+        }
         // A cancel may come while the platform brings what the processor needs to go to its handler. The
         // page fault waits in the processor then, for the next run, which may be of other code: the
         // kernel's, for an interrupt, or another thread's. The instruction that made it makes it again.
@@ -825,8 +918,15 @@ unsafe impl partition::Hypervisor for Partition {
             names[count..][..WAITING.len()].copy_from_slice(&WAITING);
             count += WAITING.len();
         }
+        #[cfg(feature = "counts")]
+        let taken = registers.iter().find_map(|(register, value)| match value {
+            Value::Word(to) if *register == Reg::Rip && *to >= crate::x86_64::RING0_BASE => {
+                Some((*to, self.waiting(index)))
+            }
+            _ => None,
+        });
         // SAFETY: both arrays hold at least `count` entries.
-        self.steps.time("registers", || {
+        let done = self.steps.time("registers", || {
             check("WHvSetVirtualProcessorRegisters", unsafe {
                 WHvSetVirtualProcessorRegisters(
                     self.handle,
@@ -836,7 +936,12 @@ unsafe impl partition::Hypervisor for Partition {
                     values.0.as_ptr(),
                 )
             })
-        })
+        });
+        #[cfg(feature = "counts")]
+        if let Some((to, was)) = taken {
+            trace::note(trace::Step::Taken(index, to, was, self.waiting(index)));
+        }
+        done
     }
 
     fn area(&self, index: u32) -> Result<Vec<u8>, Error> {
