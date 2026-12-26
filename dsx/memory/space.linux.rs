@@ -1195,9 +1195,7 @@ impl AddressSpace {
         self.calls
             .map(scratch, PAGE, Access::READ_WRITE, Shows::Fresh)?;
         self.calls.copy(from, scratch)?;
-        if access != Access::READ_WRITE {
-            self.calls.protect(scratch, PAGE, access)?;
-        }
+        self.calls.protect_to_move(scratch, PAGE, access)?;
         self.calls.move_pages(scratch, PAGE, to)
     }
 
@@ -1254,7 +1252,7 @@ impl AddressSpace {
                     Some((to, access)) => {
                         // The bytes take the place of the pool's page at the guest address in one
                         // step, and the scratch area keeps an empty mapping.
-                        self.calls.protect(from, end - page, access)?;
+                        self.calls.protect_to_move(from, end - page, access)?;
                         self.calls.move_pages(from, end - page, to)?;
                         let place = Place::Guest {
                             guest: to,

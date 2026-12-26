@@ -115,6 +115,35 @@ impl Peer {
         Ok(())
     }
 
+    pub(crate) fn fill(&self, at: u64, len: u64) -> Result<()> {
+        // A byte of each page, as many as the host takes in one call.
+        const MOST: u64 = 512;
+        let pid = self.pid.load(Ordering::Acquire);
+        let pages = len / crate::PAGE;
+        let mut bytes = [0u8; MOST as usize];
+        let mut done = 0;
+        while done < pages {
+            let some = (pages - done).min(MOST);
+            let theirs: Vec<libc::iovec> = (done..done + some)
+                .map(|page| libc::iovec {
+                    iov_base: (at + page * crate::PAGE) as *mut libc::c_void,
+                    iov_len: 1,
+                })
+                .collect();
+            let ours = libc::iovec {
+                iov_base: bytes.as_mut_ptr().cast(),
+                iov_len: some as usize,
+            };
+            // SAFETY: the call writes only `bytes`, no more than it has, and reads the peer's memory.
+            match unsafe { libc::process_vm_readv(pid, &ours, 1, theirs.as_ptr(), some as _, 0) } {
+                read if read > 0 => done += read as u64,
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                _ => return Err(Error::last_os_error()),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn goes_on_as(&self, pid: libc::pid_t) {
         self.pid.store(pid, Ordering::Release);
     }

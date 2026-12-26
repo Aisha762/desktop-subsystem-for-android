@@ -12,9 +12,26 @@
 //! reads where it wrote nothing yet is the host's own page of zeros, which is no memory of anybody's
 //! ([`Calls::show_zeros`]), and its first write there only needs the right to.
 //!
-//! The rest is as it is without this: pages of the pool and of files, a page that the guest may run, one
-//! that is kept with no access, and pages that move. Their addresses are not looked after any more, or
-//! have rights that are theirs alone ([`How::Aside`]).
+//! New pages that come many at a time are left to the host ([`How::Free`]): it puts each there at the first
+//! touch, as for any program, which costs it less than to make one of its zeros into a page. They are looked
+//! after again before anything is done to them that needs it, and so are pages that moved or that the
+//! process mapped itself.
+//!
+//! The rest is as it is without this: pages of the pool and of files, a page that the guest may run, and one
+//! that is kept with no access. Their addresses are not looked after any more, or have rights that are
+//! theirs alone ([`How::Aside`]).
+//!
+//! What is written down here is all there is of what the host looks after, and the host changes that by
+//! itself in some cases:
+//!
+//! - It looks after no page that was moved, nor after what that became one mapping with
+//!   ([`Outside::look_after`]). So pages are moved only once nobody looks after them.
+//! - A page that goes by madvise() leaves its place looked after, or not, as it was. So a place that is left
+//!   to the host is looked after again before its pages go: a touch would bring one there otherwise.
+//! - A new mapping is not looked after.
+//! - It has only so many mappings for a process (`vm.max_map_count`), and refuses to look after a part of one, or
+//!   to leave it, when that would make one too many. What it refused goes the way it goes without this.
+//! - What it no longer looks after can be written again, whatever was said of it before.
 //!
 //! The parts take addresses and no memory. What is written down of them is by run, not by page.
 
@@ -33,6 +50,11 @@ pub type Offered = Box<dyn FnOnce() -> Option<Outside> + Send>;
 
 /// The bytes whose entries are one page of the host's page tables.
 const TABLE: u64 = 512 * PAGE;
+
+/// New pages that come together are left to the host ([`How::Free`]) from so many bytes on. The host puts a
+/// page there at the first touch as it does for any program, and one that is never touched takes no
+/// memory. For fewer it is not worth that the host has one mapping more meanwhile.
+const FREE_LEAST: u64 = 16 * PAGE;
 
 /// Pages whose right to write changes are one request to the host with those up to so many bytes
 /// further on, if what is between has nothing to lose by it. To look at as many pages takes the host
@@ -53,8 +75,32 @@ enum How {
     /// As `Closed`, and none is the process's own: they read as zeros.
     Zeros,
     /// Their part of the mapping has other rights, which only the process changes. `closed` as above, for
-    /// when it has the usual ones again.
-    Aside { closed: bool },
+    /// when it has the usual ones again, and `free` for one that is as `Free` then.
+    Aside { closed: bool, free: bool },
+    /// They may be read and written, and nobody looks after them: the host itself puts a page of zeros where
+    /// one is touched. The kernel has all of them, whether they were touched or not.
+    Free,
+}
+
+impl How {
+    fn closed(self) -> bool {
+        matches!(
+            self,
+            How::Closed | How::Zeros | How::Aside { closed: true, .. }
+        )
+    }
+
+    fn free(self) -> bool {
+        matches!(self, How::Free | How::Aside { free: true, .. })
+    }
+
+    /// The same pages with other rights, which their process gives them.
+    fn aside(self) -> Self {
+        How::Aside {
+            closed: self.closed(),
+            free: self.free(),
+        }
+    }
 }
 
 impl Along for How {
@@ -70,6 +116,8 @@ enum Due {
     Zeros { write: bool },
     /// The host's page of zeros comes, to be read.
     Shown,
+    /// Nobody looks after the pages any more, and the host puts one where a touch is ([`How::Free`]).
+    Free,
     /// A page comes with what is in the one at `from` by then, to be written or not.
     As { from: u64, write: bool },
     /// The pages may be written, or not any more. Others in between are not there or are so already.
@@ -106,6 +154,8 @@ pub struct Looked {
     /// Those a thread was told of last, which may be there until its code runs.
     told: Option<(u64, u64, Arc<dyn Empties>)>,
     away: Option<Away>,
+    /// The rights of the pages that move next ([`Calls::protect_to_move`]).
+    come_with: Option<(u64, u64, Access)>,
 }
 
 /// Whether two runs of bytes have one in common.
@@ -122,6 +172,15 @@ fn whole_or_by_page(at: u64, len: u64, what: impl Fn(u64, u64) -> Result<()>) ->
         }
         done => done,
     }
+}
+
+/// Has the host's page of zeros come at each of the pages from `at` that is not there.
+fn come_where_none_is(outside: &Outside, at: u64, len: u64) -> Result<()> {
+    (0..len / PAGE).try_for_each(|page| match outside.zeros(at + page * PAGE, PAGE) {
+        // A thread touched it while nobody looked after it.
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => Ok(()),
+        done => done,
+    })
 }
 
 /// The process has no memory any more once it has ended, which is said as its own answers say it.
@@ -161,6 +220,7 @@ impl Looked {
             going: None,
             told: None,
             away: None,
+            come_with: None,
         }
     }
 
@@ -183,6 +243,7 @@ impl Looked {
         let Some(outside) = &self.outside else {
             return Ok(());
         };
+        let mut refused = Vec::new();
         for (at, len, what) in due {
             let done = match what {
                 // Written at once: a page of its own, rather than the host's page of zeros first.
@@ -192,6 +253,14 @@ impl Looked {
                 }
                 Due::Zeros { write: false } => (0..len / PAGE)
                     .try_for_each(|page| outside.put(at + page * PAGE, &ZEROS, false)),
+                // A host that has no more mappings for the process has its pages of zeros come at once.
+                Due::Free => match outside.forget(at, len) {
+                    Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => outside
+                        .look_after(at, len)
+                        .and_then(|()| come_where_none_is(outside, at, len))
+                        .map(|()| refused.push((at, len))),
+                    done => done,
+                },
                 // By the host's mapping no write is refused before the second request.
                 Due::Shown => whole_or_by_page(at, len, |at, len| outside.zeros(at, len))
                     .and_then(|()| self.change_rights(outside, at, len, false)),
@@ -211,7 +280,48 @@ impl Looked {
             };
             done.map_err(|error| failed(error, &format!("{what:?}"), at, len))?;
         }
+        for (at, len) in refused {
+            self.mark(at, len, How::Open);
+        }
         Ok(())
+    }
+
+    /// Has the pages from `at` looked after again, which are [`How::Free`] and as every call asked for so far
+    /// leaves them. With `stay` each of them is there from then on, touched or not. Without it they go next,
+    /// and only after this, so that no touch brings one meanwhile. Whether they are looked after: when the
+    /// host has no more mappings for the process they are not, and the process has to do what is next.
+    fn take_back(&mut self, at: u64, len: u64, stay: bool) -> Result<bool> {
+        self.settle()?;
+        if stay {
+            // Before: one that is looked after and not there can be written by nobody, and the kernel may
+            // be about to.
+            self.inner.fill(at, len)?;
+        }
+        let Some(outside) = &self.outside else {
+            return Ok(false);
+        };
+        match outside.look_after(at, len).map_err(ended) {
+            Ok(()) => {
+                self.mark(at, len, How::Open);
+                Ok(true)
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => {
+                // Some of it may be.
+                outside.forget(at, len).map_err(ended)?;
+                self.pages.cut(at, len / PAGE);
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether the pages from `at` are left to the host once the process mapped them there, to be read and
+    /// written: they can be looked after again when that is of use.
+    fn leaves(&self, at: u64, len: u64) -> bool {
+        self.more
+            && self.usual(Access::READ)
+            && self.addresses.start <= at
+            && at + len <= self.addresses.end
     }
 
     /// The pages from `at`, which move next, are not looked after any more ([`Outside::forget`]). Those that
@@ -227,7 +337,7 @@ impl Looked {
         let mut next = at;
         while let Some((start, part, how)) = self.part(at, len, next) {
             next = start + part;
-            if let (Some(_), Some(outside)) = (how, &self.outside) {
+            if let (true, Some(outside)) = (how.is_some_and(|how| !how.free()), &self.outside) {
                 (outside.forget(start, part))
                     .map_err(|error| failed(error, "Forget", start, part))?;
             }
@@ -264,7 +374,13 @@ impl Looked {
     }
 
     /// The pages from `at`, which are `how`, go and nothing comes there with this change.
-    fn go(&mut self, at: u64, len: u64, how: How) -> Result<()> {
+    fn go(&mut self, at: u64, len: u64, mut how: How) -> Result<()> {
+        if how == How::Free {
+            if !self.take_back(at, len, false)? {
+                return self.inner.map(at, len, NO_ACCESS, Shows::Nothing);
+            }
+            how = How::Open;
+        }
         let there = matches!(how, How::Open | How::Closed | How::Zeros);
         if !there {
             return self.vacate(at, len, how);
@@ -389,7 +505,7 @@ impl Looked {
             How::Missing => true,
             How::Open => write,
             How::Closed | How::Zeros => !write,
-            How::Aside { .. } => false,
+            How::Aside { .. } | How::Free => false,
         };
         let mut next = from;
         while next < to {
@@ -421,6 +537,11 @@ impl Looked {
         Some((start, pages * PAGE, how))
     }
 
+    /// Whether the page at `at` is written down here at all.
+    fn looks_after(&self, at: u64) -> bool {
+        self.pages.first_in(at, at + PAGE).is_some()
+    }
+
     /// Whether pages have `access` with the rights every looked after mapping has, and what can be
     /// changed from here.
     fn usual(&self, access: Access) -> bool {
@@ -430,6 +551,13 @@ impl Looked {
 
     /// Has no page be at the pages from `at`, which are `how`, and the mapping there be as it was first.
     fn vacate(&mut self, at: u64, len: u64, how: How) -> Result<()> {
+        if how == How::Free && !self.take_back(at, len, false)?
+            || matches!(how, How::Aside { free: true, .. })
+        {
+            // Nothing looks after them, so nothing may be there that a touch brings a page to.
+            self.pages.cut(at, len / PAGE);
+            return self.inner.map(at, len, NO_ACCESS, Shows::Nothing);
+        }
         if how != How::Missing {
             self.inner.empty(at, len)?;
         }
@@ -468,7 +596,13 @@ impl Looked {
         while let Some((start, part, how)) = self.part(at, len, next) {
             next = start + part;
             let Some(how) = how else {
-                self.inner.map(start, part, access, Shows::Fresh)?;
+                if access == Access::READ_WRITE && self.leaves(start, part) {
+                    // As the mapping around, so that the host can make them one again.
+                    self.inner.map(start, part, access, Shows::Nothing)?;
+                    self.mark(start, part, How::Free);
+                } else {
+                    self.inner.map(start, part, access, Shows::Fresh)?;
+                }
                 continue;
             };
             if how == How::Zeros && access == Access::READ_WRITE {
@@ -478,7 +612,14 @@ impl Looked {
                 continue;
             }
             self.vacate(start, part, how)?;
-            if self.usual(access) {
+            if !self.looks_after(start) {
+                // The host has no more mappings for it.
+                self.inner.map(start, part, access, Shows::Fresh)?;
+            } else if access == Access::READ_WRITE && part >= FREE_LEAST && self.usual(Access::READ)
+            {
+                self.due(start, part, Due::Free);
+                self.mark(start, part, How::Free);
+            } else if self.usual(access) {
                 let write = access.write;
                 self.due(start, part, Due::Zeros { write });
                 self.mark(start, part, if write { How::Open } else { How::Closed });
@@ -486,13 +627,19 @@ impl Looked {
                 // Its rights first, so that no thread meets the pages with others.
                 self.inner.protect(start, part, access)?;
                 self.due(start, part, Due::Zeros { write: true });
-                self.mark(start, part, How::Aside { closed: false });
+                self.mark(start, part, How::Open.aside());
             }
         }
         Ok(())
     }
 
-    fn protect_part(&mut self, at: u64, len: u64, access: Access, how: How) -> Result<()> {
+    fn protect_part(&mut self, at: u64, len: u64, access: Access, mut how: How) -> Result<()> {
+        if how == How::Free && access != Access::READ_WRITE && self.usual(access) {
+            if !self.take_back(at, len, true)? {
+                return self.inner.protect(at, len, access);
+            }
+            how = How::Open;
+        }
         if how == How::Zeros {
             // They are not the process's own, and the kernel lets nobody write them.
             if access.write {
@@ -502,11 +649,12 @@ impl Looked {
                 return Ok(());
             }
         }
-        let closed = matches!(how, How::Closed | How::Zeros | How::Aside { closed: true });
+        let (closed, free) = (how.closed(), how.free());
         let wanted = if access.write { How::Open } else { How::Closed };
         let usual = self.usual(access);
         match how {
             How::Open | How::Closed if usual && how == wanted => return Ok(()),
+            How::Free if access == Access::READ_WRITE => return Ok(()),
             How::Open | How::Closed if usual => {
                 self.due_rights(at, len, access.write);
                 self.mark(at, len, wanted);
@@ -522,10 +670,10 @@ impl Looked {
         self.mark(
             at,
             len,
-            if usual {
-                How::Open
-            } else {
-                How::Aside { closed }
+            match (usual, free) {
+                (true, true) => How::Free,
+                (true, false) => How::Open,
+                (false, free) => How::Aside { closed, free },
             },
         );
         Ok(())
@@ -577,8 +725,7 @@ impl Calls for Looked {
             next = start + part;
             self.inner.protect(start, part, NO_ACCESS)?;
             if let Some(how) = how {
-                let closed = matches!(how, How::Closed | How::Zeros | How::Aside { closed: true });
-                self.mark(start, part, How::Aside { closed });
+                self.mark(start, part, how.aside());
             }
         }
         Ok(())
@@ -590,7 +737,20 @@ impl Calls for Looked {
         // What pages leave and where they come to are not looked after.
         self.forget(from, len, true)?;
         self.pages.cut(to, len / PAGE);
-        self.inner.move_pages(from, len, to)
+        self.inner.move_pages(from, len, to)?;
+        if self.leaves(to, len) {
+            // They came with the rights they had, which their process changes next or has given them.
+            let has = self
+                .come_with
+                .take()
+                .filter(|it| (it.0, it.1) == (from, len));
+            let how = match has {
+                Some((.., Access::READ_WRITE)) => How::Free,
+                _ => How::Free.aside(),
+            };
+            self.mark(to, len, how);
+        }
+        Ok(())
     }
 
     fn empty(&mut self, address: u64, len: u64) -> Result<()> {
@@ -697,24 +857,8 @@ impl Calls for Looked {
         if !self.usual(Access::READ) || free.is_none_or(|(_, end)| end < at + len) {
             return Ok(());
         }
-        // The pages may be on their way there.
-        self.settle()?;
-        // One that no thread touched yet is not there. Once it is looked after a touch or a read of it
-        // would fail, and it reads as zeros until then: a read has the host's page of zeros be there.
-        let mut bytes = [0; PAGE as usize];
-        for page in 0..len / PAGE {
-            self.inner.read(at + page * PAGE, &mut bytes)?;
-        }
-        let Some(outside) = &self.outside else {
-            return Ok(());
-        };
-        match outside.look_after(at, len).map_err(ended) {
-            Ok(()) => self.mark(at, len, How::Open),
-            // The process is asked for them, as before.
-            Err(error) if error.raw_os_error().is_some() => {}
-            Err(error) => return Err(error),
-        }
-        Ok(())
+        // The process is asked for them, as before, when that cannot be.
+        self.take_back(at, len, true).map(|_| ())
     }
 
     fn goes_by(&mut self, thread: Option<Arc<dyn Empties>>) {
@@ -737,6 +881,9 @@ impl Calls for Looked {
         while let Some((start, part, Some(how))) = self.part(at, len, next) {
             next = start + part;
             self.vacate(start, part, how)?;
+            if !self.looks_after(start) {
+                return Ok(false);
+            }
         }
         self.due(at, len, Due::Shown);
         self.mark(at, len, How::Zeros);
@@ -752,6 +899,9 @@ impl Calls for Looked {
         }
         self.settle_for(to, PAGE)?;
         self.vacate(to, PAGE, how)?;
+        if !self.looks_after(to) {
+            return Ok(false);
+        }
         let write = access.write;
         self.due(to, PAGE, Due::As { from, write });
         self.mark(to, PAGE, if write { How::Open } else { How::Closed });
@@ -787,6 +937,7 @@ impl Calls for Looked {
         self.settle_for(address, len)?;
         // The guest has none of these addresses, so it makes no difference to it when.
         self.forget(address, len, false)?;
+        self.come_with = Some((address, len, access));
         self.inner.protect(address, len, access)
     }
 

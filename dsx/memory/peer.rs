@@ -147,6 +147,13 @@ impl Peer {
         self.0.read_allowed(address, into)
     }
 
+    /// Has the host put a page of zeros at each of the `len` bytes from `at` where none is, as at a read by the
+    /// peer's code, which may read there.
+    #[cfg(target_os = "linux")]
+    pub fn fill(&self, at: u64, len: u64) -> Result<()> {
+        self.0.fill(at, len)
+    }
+
     /// The peer's memory is written as that of the process `pid` from now on, a child of this one that has
     /// the same memory and stays when the peer itself is killed. It is read as before.
     #[cfg(target_os = "linux")]

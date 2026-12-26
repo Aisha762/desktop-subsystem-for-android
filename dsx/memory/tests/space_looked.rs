@@ -709,6 +709,184 @@ fn nfr1_a_page_that_nobody_touched_is_zeros_after_a_fork() {
     assert!(g.write(first, [2; 8]));
 }
 
+/// How many of the host's mappings lie among the guest's addresses.
+fn mappings(g: &Guest) -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let ends = |line: &str| -> (u64, u64) {
+        let (from, to) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        let number = |it| u64::from_str_radix(it, 16).unwrap();
+        (number(from), number(to))
+    };
+    (maps.lines().map(ends))
+        .filter(|&(from, to)| from < g.at + GUEST && to > g.at)
+        .count()
+}
+
+/// Which of the `pages` pages from `at` the host has memory or its page of zeros at.
+fn there(at: u64, pages: u64) -> Vec<bool> {
+    let mut is = vec![0u8; pages as usize];
+    // SAFETY: the call writes a byte for each page.
+    let done = unsafe { libc::mincore(at as *mut _, (pages * PAGE) as usize, is.as_mut_ptr()) };
+    assert_eq!(done, 0);
+    is.into_iter().map(|it| it & 1 != 0).collect()
+}
+
+/// A guest with 32 new pages that came at once from its page 16 on, the pool's first. It wrote to the third.
+fn guest_with_run() -> (Guest, u64) {
+    let mut g = guest(true);
+    let at = g.page(16);
+    // The addresses are looked after from here on.
+    g.asks(&[own(g.page(80), 1, 40 * PAGE, BOTH)]);
+    assert_eq!(g.asks(&[own(at, 32, 0, BOTH)]), 0);
+    assert_eq!(there(at, 32), [false; 32], "nothing touched them");
+    assert!(g.write(at + 2 * PAGE, [7; 8]));
+    (g, at)
+}
+
+/// New pages that come many at a time are the host's to fill, and take memory where they are touched. A fork
+/// finds each of them there, touched or not, and none that can be written.
+#[test]
+fn nfr1_a_fork_finds_the_pages_of_a_run_that_nobody_touched() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let (mut g, at) = guest_with_run();
+    let shares = Change::ReadOnly {
+        guest: g.page(0),
+        pages: GUEST / PAGE,
+    };
+    assert_eq!(g.asks(&[shares]), 0);
+    for page in 0..32 {
+        let has = if page == 2 { [7; 8] } else { [0; 8] };
+        assert!(!g.write(at + page * PAGE, [1; 8]), "page {page}");
+        assert_eq!(g.read(at + page * PAGE), Some(has), "page {page}");
+    }
+    // The first write after it to one that was touched, and to one that was not.
+    for (index, copy) in [(2, 33), (9, 34)] {
+        let page = at + index * PAGE;
+        let before = g.read(page);
+        g.asks(&[
+            Change::Copy {
+                at: copy * PAGE,
+                from: index * PAGE,
+            },
+            Change::Unmap {
+                guest: page,
+                pages: 1,
+            },
+            own(page, 1, copy * PAGE, BOTH),
+        ]);
+        assert_eq!(g.read(page), before);
+        assert!(g.write(page, [9; 8]));
+        let shared = g.space.room().shelf(index * PAGE);
+        assert_eq!(g.read(shared), before, "what the other process has");
+    }
+    assert!(!g.write(at + 10 * PAGE, [1; 8]));
+}
+
+/// The rights of a part of such pages change as those of any, and the rest stays as it was.
+#[test]
+fn nfr1_a_run_that_nobody_touched_takes_other_rights() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let (mut g, at) = guest_with_run();
+    let part = at + 8 * PAGE;
+    assert_eq!(g.asks(&[own(part, 8, 8 * PAGE, Access::READ)]), 0);
+    for page in 0..32 {
+        let read_only = (8..16).contains(&page);
+        assert!(g.read(at + page * PAGE).is_some(), "page {page}");
+        assert_eq!(g.write(at + page * PAGE, [page as u8; 8]), !read_only);
+    }
+    assert_eq!(g.asks(&[own(part, 8, 8 * PAGE, BOTH)]), 0);
+    assert!(g.write(part, [1; 8]) && g.write(part + 7 * PAGE, [1; 8]));
+    // Kept with no access for a while, and back.
+    let away = Change::Unmap {
+        guest: at,
+        pages: 32,
+    };
+    g.asks(&[away]);
+    for page in 0..32 {
+        assert_eq!(g.read(at + page * PAGE), None, "page {page}");
+    }
+    g.asks(&[own(at, 32, 0, BOTH)]);
+    assert_eq!(g.read(at + 20 * PAGE), Some([20; 8]));
+    assert_eq!(g.read(part), Some([1; 8]));
+}
+
+/// What of such pages goes is gone, touched or not: a touch after that is one of nothing, and the next pages
+/// there are new ones. The host has no more mappings for it in the end than before.
+#[test]
+fn nfr1_a_run_that_went_leaves_nothing_that_the_host_fills() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let (mut g, at) = guest_with_run();
+    println!("mappings with one run: {}", mappings(&g));
+    let goes = |guest: u64, pages: u64, at: u64| {
+        [
+            Change::Unmap { guest, pages },
+            Change::Drop { pages, at, own: at },
+        ]
+    };
+    // From the middle first.
+    g.asks(&goes(at + 8 * PAGE, 8, 8 * PAGE));
+    println!("... and a part of it gone: {}", mappings(&g));
+    for page in 0..32 {
+        let gone = (8..16).contains(&page);
+        assert_eq!(g.write(at + page * PAGE, [3; 8]), !gone, "page {page}");
+        assert_eq!(g.read(at + page * PAGE).is_none(), gone, "page {page}");
+    }
+    g.asks(&goes(at, 8, 0));
+    g.asks(&goes(at + 16 * PAGE, 16, 16 * PAGE));
+    for page in 0..32 {
+        assert_eq!(g.read(at + page * PAGE), None, "page {page}");
+        assert!(!g.write(at + page * PAGE, [3; 8]), "page {page}");
+    }
+    let empty = mappings(&g);
+    println!("... and all of it gone: {empty}");
+    for round in 0..8 {
+        assert_eq!(g.asks(&[own(at, 32, 0, BOTH)]), 0);
+        assert_eq!(g.read(at + 5 * PAGE), Some([0; 8]), "round {round}");
+        assert!(g.write(at + 5 * PAGE, [round; 8]));
+        g.asks(&goes(at, 32, 0));
+        assert!(!g.write(at + 6 * PAGE, [3; 8]));
+        let now = mappings(&g);
+        assert!(now <= empty + 1, "{now} after {empty}, round {round}");
+    }
+}
+
+/// A place that a page was moved away from is as before once another page came and went there: the process is
+/// asked no more for what comes next.
+#[test]
+fn nfr1_a_place_that_a_page_left_is_looked_after_again() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    let (here, there) = (g.page(3), g.page(60));
+    let unmap = |guest| Change::Unmap { guest, pages: 1 };
+    g.asks(&[own(here, 1, 0, BOTH)]);
+    assert!(g.write(here, [7; 8]));
+    g.asks(&[unmap(here)]);
+    g.asks(&[own(there, 1, 0, BOTH)]);
+    assert_eq!([g.read(here), g.read(there)], [None, Some([7; 8])]);
+    g.asks(&[own(here, 1, PAGE, BOTH)]);
+    assert_eq!(g.read(here), Some([0; 8]));
+    assert!(g.write(here, [8; 8]));
+    for (guest, at) in [(here, PAGE), (there, 0)] {
+        let drop = Change::Drop {
+            pages: 1,
+            at,
+            own: at,
+        };
+        assert_eq!(g.asks(&[unmap(guest), drop]), 1);
+        assert_eq!(g.read(guest), None);
+        assert_eq!(g.asks(&[own(guest, 1, 5 * PAGE + at, BOTH)]), 0);
+        assert_eq!(g.read(guest), Some([0; 8]));
+    }
+}
+
 /// A page that comes back to the place it was first at leaves everything beside it as it was: nothing is
 /// there where the kernel has nothing, and other pages still come there.
 #[test]

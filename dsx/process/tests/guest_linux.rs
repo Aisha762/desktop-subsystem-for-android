@@ -2265,6 +2265,7 @@ fn nfr1_a_change_of_memory_wakes_no_other_thread() {
             while_runs("guest-wakes", &changes_program(once, beside), &[], |pid| {
                 let slept = slept(pid);
                 println!("nfr1: {what}, {CHANGES} times, a thread beside: {beside}: {slept:?}");
+                println!("nfr1: ... the host has {} mappings for it", maps(pid).len());
                 if lets.as_ref().is_ok_and(|protects| *protects) && !beside {
                     assert!(slept[1] < CHANGES / 4, "{what}: {slept:?}");
                 }

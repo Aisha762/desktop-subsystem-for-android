@@ -422,6 +422,11 @@ impl Calls for Maps {
         self.1.read(from, into)
     }
 
+    fn fill(&mut self, at: u64, len: u64) -> Result<()> {
+        self.finish()?;
+        self.1.fill(at, len)
+    }
+
     fn copy(&mut self, from: u64, to: u64) -> Result<()> {
         let mut bytes = [0; PAGE as usize];
         self.read(from, &mut bytes)?;

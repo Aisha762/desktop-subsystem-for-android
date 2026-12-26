@@ -97,6 +97,13 @@ pub trait Calls: Send {
     /// as every call asked for so far leaves them.
     fn read(&mut self, from: u64, into: &mut [u8]) -> Result<()>;
 
+    /// Has a page be at each of the `len` bytes from `at`, which the process may read, where the host would put
+    /// one at a touch: one of zeros, which takes no memory. It is as every call asked for so far leaves them.
+    fn fill(&mut self, at: u64, len: u64) -> Result<()> {
+        let mut bytes = [0; PAGE as usize];
+        (0..len / PAGE).try_for_each(|page| self.read(at + page * PAGE, &mut bytes))
+    }
+
     /// Copies the page of the process's at `from`, whatever the guest's code may do with it, to the one
     /// at `to`, which it may write.
     fn copy(&mut self, from: u64, to: u64) -> Result<()>;
