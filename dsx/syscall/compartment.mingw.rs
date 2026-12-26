@@ -2343,7 +2343,9 @@ mod tests {
             &notes_the_touch(),
             TOUCHES,
             |compartment, thread, _, data| {
+                let begins = thread.frame().unwrap();
                 for round in 0..3 {
+                    thread.set_frame(&begins).unwrap();
                     let mut frame = touching(thread);
                     frame[16] = NO_CODE_AT;
                     // Every register is as it was, also the ones that the processor wrote for the fault.
