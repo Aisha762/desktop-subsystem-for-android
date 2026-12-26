@@ -2335,6 +2335,37 @@ mod tests {
         );
     }
 
+    /// As above, but the platform gives the fault to the processor all the same, once the thread was taken to
+    /// the kernel's code. That it is one of ring 3's says that it is no fault of that code's.
+    #[test]
+    fn x_fr33_a_fault_of_the_programs_that_comes_late_is_not_the_kernels_codes() {
+        with_door(
+            &notes_the_touch(),
+            TOUCHES,
+            |compartment, thread, _, data| {
+                for round in 0..3 {
+                    let mut frame = touching(thread);
+                    frame[16] = NO_CODE_AT;
+                    // Every register is as it was, also the ones that the processor wrote for the fault.
+                    (frame[4], frame[5], frame[9]) = (0x60_0000 - 64, 0x1234, 0x5678 + round);
+                    thread.set_frame(&frame).unwrap();
+                    compartment.stop(thread.place()).unwrap();
+                    assert_eq!(thread.run().unwrap(), Exit::Stopped);
+                    assert!(thread.takes_interrupts().unwrap());
+                    wait_for_code(thread, NO_CODE_AT);
+                    assert_eq!(thread.run().unwrap(), NO_CODE);
+                    assert_eq!(word(data, LEFT as usize), 1 << 63);
+                    assert_eq!(word(data, STACK as usize - 5 * 8), NO_CODE_AT);
+                    assert_eq!(word(data, STATE as usize) as u32, crate::door::USER);
+                    let after = thread.frame().unwrap();
+                    for index in [4, 5, 9, 16] {
+                        assert_eq!(after[index], frame[index], "register {index}");
+                    }
+                }
+            },
+        );
+    }
+
     /// The same with the program's own fault, and a stop at any time of it.
     #[test]
     fn x_fr33_a_thread_is_stopped_at_any_time_as_it_goes_to_code_that_is_missing() {

@@ -532,6 +532,7 @@ impl Compartment {
             enters: false,
             stands: Default::default(),
             parked: Default::default(),
+            taken_at: Default::default(),
             #[cfg(feature = "counts")]
             repeats: Default::default(),
         };
@@ -596,6 +597,8 @@ pub struct Thread<'a> {
     // Where it was as it left behind a page fault, until it runs again or something changes its
     // registers: the processor has it in ring 0 then, and these are in its slot.
     parked: std::cell::Cell<Option<Parked>>,
+    // Where its own code was, and with which flags, as it was taken to the kernel's for an interrupt last.
+    taken_at: std::cell::Cell<(u64, u64)>,
     // What the instruction of its last touch repeats: see [`Thread::left_to_repeat`].
     #[cfg(feature = "counts")]
     repeats: std::cell::Cell<Option<Repeats>>,
@@ -989,6 +992,14 @@ impl Thread<'_> {
                 (was[0], was[1])
             }
         };
+        self.taken_at.set((ip, flags));
+        self.begins_interrupt(slot)?;
+        Ok(true)
+    }
+
+    /// Has the thread begin with an interrupt in the kernel's code, from where [`Thread::taken_at`] says.
+    fn begins_interrupt(&self, slot: *mut Slot) -> Result<(), Error> {
+        let (ip, flags) = self.taken_at.get();
         // SAFETY: the slot is there as long as the compartment, and the thread's code does not run.
         unsafe {
             (&raw mut (*slot).ip).write_volatile(ip);
@@ -1001,8 +1012,30 @@ impl Thread<'_> {
             (Reg::Rflags, Value::Word(door::FLAGS_FIXED)),
             (Reg::Cs, Value::Segment(x86_64::RING0_CODE)),
             (Reg::Ss, Value::Segment(x86_64::RING0_DATA)),
-        ])?;
-        Ok(true)
+        ])
+    }
+
+    /// Whether a page fault that the processor says ring 0's code made is one of the thread's own code from
+    /// before it was taken there. The processor says in the error code which ring's access it was, and no
+    /// access of ring 0's code is ring 3's: the two disagree only for an exception that the platform kept
+    /// as the thread was stopped and gave the processor at its next run. The thread is then as if it had not
+    /// come, and its own code makes the fault again when it goes on.
+    ///
+    /// On the way in from an interrupt the processor wrote over what the slot said of where the thread was,
+    /// so that begins again: nothing of it had run. In the kernel's own code nothing is lost.
+    fn came_late(&self, slot: *mut Slot) -> Result<bool, Error> {
+        // SAFETY: the slot is there as long as the compartment, and the thread's code does not run.
+        let held = unsafe { slot.read_volatile() };
+        if held.code as u32 & door::FAULT_RING3 == 0 {
+            return Ok(false);
+        }
+        if held.ip == Doorway::get().interrupt {
+            // The stack pointer is the thread's own there.
+            self.park(slot, true);
+            self.begins_interrupt(slot)?;
+            return Ok(true);
+        }
+        Ok(held.ip < x86_64::RING0_BASE)
     }
 
     /// Takes the thread back to its own code as the way out of the kernel's left it in its slot.
@@ -1239,11 +1272,16 @@ impl Thread<'_> {
                 self.park(slot, held.cs & 3 == 0);
                 let rax = [(Reg::Rax, Value::Word(held.address))];
                 self.set(if at == way.seen { &rax } else { &[] })?;
+                if held.cs & 3 == 0 {
+                    // One that came late has the way in begin again, and there is nothing else to undo.
+                    self.came_late(slot)?;
+                }
                 Some(Left::Stopped {
                     at: held.ip,
                     flags: held.flags,
                 })
             }
+            Left::Halted { at } if at == way.failed && self.came_late(slot)? => None,
             Left::Halted { at } if at == way.told || at == way.failed => {
                 let ring0 = at == way.failed;
                 let held = self.park(slot, ring0);
