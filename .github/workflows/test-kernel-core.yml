@@ -746,7 +746,7 @@ jobs:
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
       # With the options Android needs, as the x86-64 kernel with Android's options has them.
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       # The kernel under test carries one program, tests/init_arm64.S, as its /init.
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
@@ -788,6 +788,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
@@ -867,7 +869,7 @@ jobs:
       DSX_KERNEL_HOST: macos
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64-macos
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -910,6 +912,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
           grep -qx 'CONFIG_HOSTED_GRANULE_16K=y' "$DSX_KERNEL_OUT/.config" \
@@ -1369,7 +1373,9 @@ jobs:
           # And what mounts of an ext4 take, as Android has some sixty.
           bash ../.github/scripts/kernel/mounts.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/mounts" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
           # And files that are the host's files as they are.
-          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
+          cargo build -q -p dsx-process --example borrow
+          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/examples/borrow.exe dsx.test.borrow target/debug/dsx-process-kernel.exe --link 'borrow=\\.\pipe\dsx.test.borrow'
+          grep -aF "plain: a program of the host read the files that were lent to it" "$RUNNER_TEMP/plain.txt"
           # Again, with the kernel's process and the guest processes in the host's container, as
           # on x86-64 below. The program of the host tells the kernel in this container that it
           # listens again.
@@ -2156,7 +2162,12 @@ jobs:
 
       - name: Use files that are the host's files as they are
         working-directory: dsx
-        run: bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
+        env:
+          BORROW_PIPE: '\\.\pipe\dsx.test.borrow'
+        run: |
+          cargo build -q -p dsx-process --example borrow
+          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/examples/borrow.exe dsx.test.borrow target/debug/dsx-process-kernel.exe --link "borrow=$BORROW_PIPE"
+          grep -aF "plain: a program of the host read the files that were lent to it" "$RUNNER_TEMP/plain.txt"
 
       # The guest's data on a volume of the host that is full. The first kernel is ended at once
       # with its ext4's journal not written out yet, and then other files take the rest of the
@@ -2357,7 +2368,7 @@ jobs:
     name: Run the kernel's own tests of BPF's programs, its memory and its mappings (windows, x64)
     needs: build-tests
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -2388,12 +2399,13 @@ jobs:
       # Every program of the kernel's own tests is made into the processor's code and gives
       # what it should: none is left to the interpreter. Four threads then map and unmap memory of
       # the kernel at once, in the ways the mask names that fit in the memory there is.
+      # Its ciphers are tested in a run of their own, below.
       - name: Run the kernel's own tests of BPF's programs, its memory and its mappings
         working-directory: dsx
         run: |
           cargo build -q -p dsx-process
           status=0
-          ../.github/scripts/kernel/timed.sh 240 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none test_vmalloc.nr_threads=4 test_vmalloc.test_loop_count=1000 test_vmalloc.run_test_mask=1977" < /dev/null > "$RUNNER_TEMP/tests.txt" 2>&1 || status=$?
+          ../.github/scripts/kernel/timed.sh 240 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none test_vmalloc.nr_threads=4 test_vmalloc.test_loop_count=1000 test_vmalloc.run_test_mask=1977 cryptomgr.notests=1" < /dev/null > "$RUNNER_TEMP/tests.txt" 2>&1 || status=$?
           grep -a "FAIL\|jited:0\|bpf_test:.*Summary\|Summary:.*failed: [^0]" "$RUNNER_TEMP/tests.txt" | head -n 60 || true
           echo "the host process ended with $status (124: it was still running after four minutes)"
           # What each thread did then is only in there, and a hang may not come again for days.
@@ -2699,6 +2711,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # The host hears what each process is to the user, and which of the system's carry the sound.
+          if ! grep -a "hosted_states: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "the host was told of a process as something it is not" >&2
+            grep -a "hosted_states" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # A program has only the graphics memory it knows the key of, and the renderer hears when
           # memory it took back is let go.
           if [ "$(grep -ac "hosted_graphics_memory: PASSED" "$RUNNER_TEMP/tests.txt" || true)" != 4 ]; then
@@ -2712,6 +2731,31 @@ jobs:
           if [ "$passed" != 32 ]; then
             echo "$passed of 32 tests of the kernel's mappings passed" >&2
             tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+
+      # The crypto API's own tests in full, with requests made at random, of every cipher and of each way to
+      # do it that the processor has. They say how long they took. Then that what is on a disk of the guest's
+      # is the same to both of its ciphers (fs/disk_test.h).
+      - name: Run the kernel's own tests of its ciphers
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          said="$RUNNER_TEMP/cipher-tests.txt" status=0
+          ../.github/scripts/kernel/timed.sh 900 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none bpf_test.test_suite=none test_vmalloc.nr_threads=1 test_vmalloc.run_test_mask=0" < /dev/null > "$said" 2>&1 || status=$?
+          echo "the host process ended with $status (124: it was still running after fifteen minutes)"
+          bash ../.github/scripts/kernel/stands-still.sh "$said"
+          grep -a "the crypto API's own tests took\|hosted_aes: \|the ciphers: " "$said" || true
+          for passed in "the crypto API's own tests took" "hosted_aes: PASSED" "the ciphers: PASSED"; do
+            if ! grep -aq "$passed" "$said"; then
+              echo "the kernel's ciphers do not do what they should: no \"$passed\"" >&2
+              grep -a "alg: " "$said" >&2 || true
+              tail -n 40 "$said" >&2
+              exit 1
+            fi
+          done
+          if grep -a "alg: .*fail\|self-tests disabled" "$said"; then
+            echo "a cipher failed a test of the kernel's own" >&2
             exit 1
           fi
 
