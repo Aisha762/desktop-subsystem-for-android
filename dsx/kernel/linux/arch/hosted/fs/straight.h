@@ -30,6 +30,13 @@ typedef long straight_fn(void *of, loff_t pos, const struct hosted_part *parts, 
  * most. How many bytes came, which `to` is past then, or 0 when they are to be read in another way. Nothing of the
  * file may be locked.
  */
+#ifdef CONFIG_HOSTED_WASM
+static inline ssize_t straight_read(struct iov_iter *to, loff_t pos, loff_t left, straight_fn *read, void *of)
+{
+	return 0;
+}
+#else
 ssize_t straight_read(struct iov_iter *to, loff_t pos, loff_t left, straight_fn *read, void *of);
+#endif
 
 #endif
