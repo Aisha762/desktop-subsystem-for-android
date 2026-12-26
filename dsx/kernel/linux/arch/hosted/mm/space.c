@@ -1330,8 +1330,10 @@ void hosted_gather_flush(struct mm_struct *mm, unsigned long start, unsigned lon
  * has enough of them. So it would not be free with the flush that takes it from its program, and a process
  * that has its own memory would first be told to keep the page out of the program's reach, then to put it
  * somewhere else as the next one comes there, and at last that it is free: a thread of it wakes for each.
- * Emptied here, the list lets the page go with the flush, and the process hears of both at once. The kernel
- * does the same before it frees such pages where it can swap.
+ * Emptied here, the list lets the page go with the flush, and the process hears of both at once. The pages
+ * of it go where they would have gone a little later, and nothing else changes. That takes the lock of the
+ * lists of pages once for each flush that frees some, which is far less than a wake. A page that came on
+ * another processor stays held.
  */
 void hosted_pages_go(void)
 {
