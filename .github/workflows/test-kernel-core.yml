@@ -2010,7 +2010,7 @@ jobs:
     name: Run the kernel's own tests of BPF's programs, its memory and its mappings (windows, x64)
     needs: build-tests
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -2041,12 +2041,13 @@ jobs:
       # Every program of the kernel's own tests is made into the processor's code and gives
       # what it should: none is left to the interpreter. Four threads then map and unmap memory of
       # the kernel at once, in the ways the mask names that fit in the memory there is.
+      # Its ciphers are tested in a run of their own, below.
       - name: Run the kernel's own tests of BPF's programs, its memory and its mappings
         working-directory: dsx
         run: |
           cargo build -q -p dsx-process
           status=0
-          ../.github/scripts/kernel/timed.sh 240 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none test_vmalloc.nr_threads=4 test_vmalloc.test_loop_count=1000 test_vmalloc.run_test_mask=1977" < /dev/null > "$RUNNER_TEMP/tests.txt" 2>&1 || status=$?
+          ../.github/scripts/kernel/timed.sh 240 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none test_vmalloc.nr_threads=4 test_vmalloc.test_loop_count=1000 test_vmalloc.run_test_mask=1977 cryptomgr.notests=1" < /dev/null > "$RUNNER_TEMP/tests.txt" 2>&1 || status=$?
           grep -a "FAIL\|jited:0\|bpf_test:.*Summary\|Summary:.*failed: [^0]" "$RUNNER_TEMP/tests.txt" | head -n 60 || true
           echo "the host process ended with $status (124: it was still running after four minutes)"
           # What each thread did then is only in there, and a hang may not come again for days.
@@ -2365,6 +2366,31 @@ jobs:
           if [ "$passed" != 32 ]; then
             echo "$passed of 32 tests of the kernel's mappings passed" >&2
             tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+
+      # The crypto API's own tests in full, with requests made at random, of every cipher and of each way to
+      # do it that the processor has. They say how long they took. Then that what is on a disk of the guest's
+      # is the same to both of its ciphers (fs/disk_test.h).
+      - name: Run the kernel's own tests of its ciphers
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          said="$RUNNER_TEMP/cipher-tests.txt" status=0
+          ../.github/scripts/kernel/timed.sh 900 target/debug/dsx-process-kernel.exe --memory 4096 ../.scratch/kernel-core/out-tests/vmlinux "rdinit=/none bpf_test.test_suite=none test_vmalloc.nr_threads=1 test_vmalloc.run_test_mask=0" < /dev/null > "$said" 2>&1 || status=$?
+          echo "the host process ended with $status (124: it was still running after fifteen minutes)"
+          bash ../.github/scripts/kernel/stands-still.sh "$said"
+          grep -a "the crypto API's own tests took\|hosted_aes: \|the ciphers: " "$said" || true
+          for passed in "the crypto API's own tests took" "hosted_aes: PASSED" "the ciphers: PASSED"; do
+            if ! grep -aq "$passed" "$said"; then
+              echo "the kernel's ciphers do not do what they should: no \"$passed\"" >&2
+              grep -a "alg: " "$said" >&2 || true
+              tail -n 40 "$said" >&2
+              exit 1
+            fi
+          done
+          if grep -a "alg: .*fail\|self-tests disabled" "$said"; then
+            echo "a cipher failed a test of the kernel's own" >&2
             exit 1
           fi
 
