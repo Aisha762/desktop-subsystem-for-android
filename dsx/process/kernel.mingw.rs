@@ -987,19 +987,20 @@ impl crate::guests::Process for Guest {
         (self.pool_at != 0).then(|| self.peer.take_piece(self.pool_at + piece))
     }
 
-    fn rest_pieces(&self) {
+    fn rest_pieces(&self) -> usize {
         let worked = self.peer.worked();
         if self.pool_at == 0 || worked.is_some_and(|it| it == self.rested.load(Ordering::Relaxed)) {
-            return;
+            return 0;
         }
-        for piece in Guest::given(self) {
-            // The kernel's code and constants are nobody's to free.
-            if !self.block.contains(&piece) {
-                self.peer.rest(self.pool_at + piece, VIEW);
-            }
+        let mut pieces = Guest::given(self);
+        // The kernel's code and constants are nobody's to free.
+        pieces.retain(|piece| !self.block.contains(piece));
+        for piece in &pieces {
+            self.peer.rest(self.pool_at + piece, VIEW);
         }
         // What it had worked before: whatever it touched meanwhile is let go of the next time.
         self.rested.store(worked.unwrap_or(0), Ordering::Relaxed);
+        pieces.len()
     }
 
     fn let_go(&self) -> bool {

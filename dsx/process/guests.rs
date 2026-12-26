@@ -520,7 +520,11 @@ pub trait Process: Send + Sync + 'static {
     /// Has the process hold no page of the kernel's memory until it touches it again, on a host that has
     /// the memory of a freed page back only once nobody holds it. The process keeps every piece it
     /// was given, and does not run for this. One that did not run since the last time holds none.
-    fn rest_pieces(&self) {}
+    ///
+    /// Says how many pieces the host was asked for.
+    fn rest_pieces(&self) -> usize {
+        0
+    }
 
     /// Whether the process has the piece of `pool` at `piece` as it is now.
     fn holds_piece(&self, _pool: &Pool, _piece: u64) -> bool {
@@ -2151,11 +2155,21 @@ impl<H: Host> Guests<H> {
 
     fn rest_once(&'static self, frees: fn()) {
         let spaces: Vec<_> = self.held().spaces.values().cloned().collect();
+        let (began, mut pieces, mut ran) = (std::time::Instant::now(), 0, 0);
         for space in spaces {
             let guest = locked(&space).guest.clone();
             if let Some(guest) = guest {
-                guest.rest_pieces();
+                let its = guest.rest_pieces();
+                pieces += its;
+                ran += usize::from(its != 0);
             }
+        }
+        if pieces != 0 {
+            eprintln!(
+                "memory: {ran} processes that ran since the last rest hold no page of the kernel's \
+                 memory any more: {pieces} pieces of 64 KiB, in {} us",
+                began.elapsed().as_micros()
+            );
         }
         frees();
         if let Some(memory) = self.memory.get() {
@@ -5983,10 +5997,11 @@ mod tests {
     }
 
     impl Process for NoProcess {
-        fn rest_pieces(&self) {
+        fn rest_pieces(&self) -> usize {
             if let Some(rests) = self.rests {
                 rests.fetch_add(1, Ordering::Relaxed);
             }
+            0
         }
 
         fn held(&self) -> std::io::Result<Vec<file::Held>> {
