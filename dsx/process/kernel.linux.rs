@@ -37,7 +37,7 @@ use dsx_syscall::trap::{self, Waiting};
 use dsx_syscall::{Channel, Request};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut, Range};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -213,6 +213,29 @@ type Kept = Arc<Mutex<Option<Vec<Box<dyn Send + Sync>>>>>;
 fn let_go_of(kept: &Kept) {
     let gone = locked(kept).take();
     drop(gone);
+}
+
+/// Starts `command` as a process whose memory is its own once this returns.
+///
+/// The host lets who starts a program go on as soon as the new process needs the starter's memory no more,
+/// which is a moment before it has its own: whoever names its memory in between, by its number or by
+/// `/proc`, gets the starter's. The descriptors that a program does not take along are closed after that, so
+/// the end of a pipe that only the new process had says when it is over.
+fn spawned(command: &mut Command) -> Result<Child> {
+    let mut ends = [0; 2];
+    // SAFETY: `ends` has room for the two descriptors.
+    checked(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } as libc::c_long)?;
+    // SAFETY: made just now, and this function's own.
+    let [mut over, held] = ends.map(|end| unsafe { File::from_raw_fd(end) });
+    let mut child = command.spawn()?;
+    drop(held);
+    // Nobody writes there: it ends, whatever came of the process.
+    if let Err(error) = over.read_to_end(&mut Vec::new()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    Ok(child)
 }
 
 /// The process `pid` ended, which nobody had it do.
@@ -648,7 +671,7 @@ impl Guest {
         // Nothing of this process's runs in the new one before its program. So the host need not copy
         // this process's memory map for it, while whose every change waits, nor each page that is written
         // here meanwhile: the two share it until the program is there.
-        let mut child = command.spawn()?;
+        let mut child = spawned(&mut command)?;
         // What was made for the process ends with it: no other has the ends that it writes.
         drop((ours, command, image, leaders, mappers, empty));
         let pid = child.id() as libc::pid_t;
@@ -1576,6 +1599,41 @@ mod tests {
             filters: &filters(&List::first(), Processor::this().unwrap(), BELL as u32).unwrap(),
         };
         Guest::start(Path::new("/bin/cat"), begin, Asked::default()).unwrap()
+    }
+
+    /// The memory that is named by a new process's number is its own from the start, and never this one's.
+    #[test]
+    fn nfr5_a_process_that_was_just_started_has_its_own_memory() {
+        // A page of this process alone, at an address where a program has nothing.
+        // SAFETY: a new mapping, wherever the host chooses.
+        let mine = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mine, libc::MAP_FAILED);
+        // SAFETY: the page was made above.
+        unsafe { mine.cast::<[u8; 8]>().write(*b"starters") };
+        let own = std::fs::read_link("/proc/self/exe").unwrap();
+        for round in 0..200 {
+            let mut command = Command::new("/bin/cat");
+            command.stdin(Stdio::piped()).stdout(Stdio::null());
+            let mut child = spawned(&mut command).unwrap();
+            let runs = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+            let mut found = [0; 8];
+            let read = (Peer::of(&child).unwrap()).read(mine as u64, &mut found);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_ne!(runs, own, "round {round}");
+            assert!(read.is_err() || &found != b"starters", "round {round}");
+        }
+        // SAFETY: as above, and nothing uses it any more.
+        unsafe { libc::munmap(mine, PAGE as usize) };
     }
 
     /// The queue of a process that ended by itself is the kernel's again by its end, whoever still
