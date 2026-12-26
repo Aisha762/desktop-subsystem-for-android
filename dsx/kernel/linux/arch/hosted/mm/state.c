@@ -116,7 +116,7 @@ static void tell(struct mm_struct *mm)
 		smp_mb();
 	}
 	spin_unlock(&mm->context.telling);
-	if (READ_ONCE(mm->context.state) != HOSTED_STATE_FRONT)
+	if (!hosted_in_front(READ_ONCE(mm->context.state)))
 		hosted_walks_rest(mm);
 }
 
