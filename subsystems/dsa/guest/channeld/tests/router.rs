@@ -1689,6 +1689,8 @@ fn router_with_a_radio_hal() -> (
     router.subscribe(AGENT, agent.clone());
     router.from_guest(AGENT, agent_connected()).unwrap();
     apart_from_boot(&host);
+    // What every agent is told as it connects, such as whether Bluetooth is in use.
+    agent.frames.lock().unwrap().clear();
     (router, host, radio, agent)
 }
 
