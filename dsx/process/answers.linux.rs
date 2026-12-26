@@ -250,8 +250,25 @@ struct Open {
     fewer: Condvar,
 }
 
-/// One of them, for as long as it is.
-struct One(Arc<Open>);
+/// Where the socket goes that questions come over: behind every pipe that one is answered on. The host lets
+/// go of what an ended process had from the last number to the first. So whoever finds that a pipe ended
+/// with the process finds that it takes no more questions either, and starts another run for the next.
+const QUESTIONS_FROM: RawFd = 1000;
+
+/// Moves the program's input there, and returns its number. The input is its output for errors then.
+fn questions() -> Result<RawFd> {
+    // SAFETY: plain values; the descriptors are the process's own, and no other thread is there.
+    unsafe {
+        let socket = libc::fcntl(libc::STDIN_FILENO, libc::F_DUPFD_CLOEXEC, QUESTIONS_FROM);
+        if socket < 0 || libc::dup2(libc::STDERR_FILENO, libc::STDIN_FILENO) < 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(socket)
+    }
+}
+
+/// One of them, for as long as it is, and where the next come from.
+struct One(Arc<Open>, RawFd);
 
 impl Drop for One {
     fn drop(&mut self) {
@@ -260,7 +277,7 @@ impl Drop for One {
         if *count == 0 {
             // Whoever sends another hears that it is not taken. Those sent before still come.
             // SAFETY: plain values.
-            unsafe { libc::shutdown(libc::STDIN_FILENO, libc::SHUT_RD) };
+            unsafe { libc::shutdown(self.1, libc::SHUT_RD) };
         }
         self.0.fewer.notify_one();
     }
@@ -278,6 +295,13 @@ pub(crate) fn run() -> i32 {
     let Some(processor) = Processor::this() else {
         return crate::guest::FAILED;
     };
+    let questions = match questions() {
+        Ok(questions) => questions,
+        Err(error) => {
+            eprintln!("names cannot be asked for a guest process: {error}");
+            return crate::guest::FAILED;
+        }
+    };
     if let Err(error) = pass::install(&filter(processor), false) {
         eprintln!("names cannot be asked for a guest process: {error}");
         return crate::guest::FAILED;
@@ -292,11 +316,11 @@ pub(crate) fn run() -> i32 {
             let _room = (open.fewer.wait_while(count, |count| *count >= AT_A_TIME))
                 .unwrap_or_else(|held| held.into_inner());
         }
-        // SAFETY: the input is this process's own socket, and only this thread reads it.
-        let came = unsafe { crate::handover::receive(libc::STDIN_FILENO, 3, false) };
+        // SAFETY: the socket is this process's own, and only this thread reads it.
+        let came = unsafe { crate::handover::receive(questions, 3, false) };
         let Some((kind, pipe)) = came else { break };
         *locked(&open.count) += 1;
-        let one = One(open.clone());
+        let one = One(open.clone(), questions);
         let Some(pipe) = pipe else { continue };
         // Where no thread can be made, the pipe ends, and so does the question.
         let _ = std::thread::Builder::new()
