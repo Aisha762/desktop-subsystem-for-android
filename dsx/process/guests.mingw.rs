@@ -103,7 +103,11 @@ impl Host for ThisHost {
     const RUNS_KERNEL: bool = true;
 
     fn piece_there(pool: &Pool, piece: u64) -> u16 {
-        pool.piece_held(piece)
+        // What is given as a whole to be read alone is none of what the kernel's code writes.
+        match pool.block().is_some_and(|block| block.all.contains(&piece)) {
+            true => 0,
+            false => pool.piece_held(piece),
+        }
     }
 
     fn kernel_inside(&self, place: &KernelPlace) -> bool {

@@ -55,7 +55,7 @@ pub(in super::super) unsafe fn take_up(
     for &(from, _) in pieces {
         if !compartment.has_kernel(from) {
             // SAFETY: the caller's contract.
-            let _ = unsafe { attach(compartment, pool, from) };
+            let _ = unsafe { super::attach_piece(compartment, pool, from) };
         }
     }
     compartment.take_up_kernel(pieces);

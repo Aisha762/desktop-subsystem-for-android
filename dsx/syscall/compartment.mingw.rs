@@ -1184,6 +1184,105 @@ mod tests {
             .unwrap();
     }
 
+    /// Has `theirs`, a pool as another process opens it, have the piece of `maker` at `piece`.
+    fn give_to(maker: &dsx_memory::Pool, theirs: &dsx_memory::Pool, piece: u64) {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let (handle, _) = maker.piece(piece).unwrap();
+        let mut own = std::ptr::null_mut();
+        // SAFETY: the handle is the maker's, and the new one is given to the other pool alone.
+        unsafe {
+            let (me, from) = (GetCurrentProcess(), handle as HANDLE);
+            let made = DuplicateHandle(me, from, me, &mut own, 0, 0, DUPLICATE_SAME_ACCESS);
+            assert_ne!(made, 0);
+            theirs.give(piece, own as usize).unwrap();
+        }
+    }
+
+    /// Taking up makes no page of a process's own out of one that all have: what the kernel's code writes
+    /// after it is in the maker's memory and in another process's, and what the maker writes is what that
+    /// code finds. So it is for code, for what is read alone, and for data.
+    #[test]
+    fn x_nfr4_what_is_taken_up_is_the_same_memory_for_every_process() {
+        const VIEW: u64 = dsx_memory::VIEW;
+        // mov rax, [rbx]; inc rax; mov [rbx], rax; hlt
+        const ADDS: [u8; 10] = [0x48, 0x8B, 0x03, 0x48, 0xFF, 0xC0, 0x48, 0x89, 0x03, 0xF4];
+        const HALTED: Exit = Exit::Fault { vector: 13 };
+        const TO_READ: u64 = PIECE;
+        const TO_WRITE: u64 = 2 * PIECE;
+        let Some(_turn) = hypervisor() else {
+            return;
+        };
+        let (kernel, _) = kernel_with(&[]);
+        let compartment = crate::Compartment::resting_with(kernel.clone()).unwrap();
+        let Some(compartment) = compartment else {
+            eprintln!("skipped: this processor has too few addresses");
+            return;
+        };
+        let maker = dsx_memory::Pool::create(4 * VIEW).unwrap();
+        maker.commit(0, 4 * VIEW).unwrap();
+        let [theirs, others] = [(); 2].map(|()| dsx_memory::Pool::open(maker.len()).unwrap());
+        maker.write(0, &ADDS).unwrap();
+        let set = |at: u64, word: u64| maker.write(at, &word.to_le_bytes()).unwrap();
+        for at in [TO_READ, TO_WRITE, TO_WRITE + dsx_memory::PAGE] {
+            set(at, 40);
+        }
+        for piece in [0, TO_READ, TO_WRITE] {
+            give_to(&maker, &theirs, piece);
+            give_to(&maker, &others, piece);
+            // SAFETY: the pool outlives the last run of the compartment's thread.
+            unsafe { compartment.attach_kernel(piece, theirs.address(piece), VIEW as usize) }
+                .unwrap();
+        }
+        // A compartment that rests has nothing to take up.
+        let _awake = compartment.awake().unwrap();
+        let mut thread = compartment.thread(0x40_0000, 0x60_0000).unwrap();
+        let all = [0, TO_READ, TO_WRITE].map(|piece| (piece, maker.piece_held(piece)));
+        assert!(all.iter().all(|one| one.1 != 0));
+        compartment.take_up_kernel(&all);
+        assert_eq!(theirs.piece_held(TO_WRITE), all[2].1, "it was taken up");
+        let word = |pool: &dsx_memory::Pool, at: u64| {
+            let mut bytes = [0; 8];
+            pool.read(at, &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        for at in [TO_WRITE, TO_WRITE + dsx_memory::PAGE] {
+            enter_kernel(&thread, &kernel, kernel.base + at);
+            assert_eq!(thread.run().unwrap(), HALTED);
+            assert_eq!(
+                [&maker, &theirs, &others].map(|pool| word(pool, at)),
+                [41; 3]
+            );
+            set(at, 100);
+            enter_kernel(&thread, &kernel, kernel.base + at);
+            assert_eq!(thread.run().unwrap(), HALTED);
+            assert_eq!(
+                [&maker, &theirs, &others].map(|pool| word(pool, at)),
+                [101; 3]
+            );
+        }
+        // What is read alone is read as the maker has it, and the write behind that is refused.
+        for value in [40, 70] {
+            set(TO_READ, value);
+            enter_kernel(&thread, &kernel, kernel.base + TO_READ);
+            assert_ne!(thread.run().unwrap(), HALTED);
+            assert_eq!(thread.kernel_registers().unwrap()[0], value + 1);
+            assert_eq!(
+                [&maker, &others].map(|pool| word(pool, TO_READ)),
+                [value; 2]
+            );
+        }
+        // The maker's code is what runs: dec rax.
+        maker.write(3, &[0x48, 0xFF, 0xC8]).unwrap();
+        enter_kernel(&thread, &kernel, kernel.base + TO_WRITE);
+        assert_eq!(thread.run().unwrap(), HALTED);
+        assert_eq!([&maker, &others].map(|pool| word(pool, TO_WRITE)), [100; 2]);
+        drop(thread);
+        for piece in [0, TO_READ, TO_WRITE] {
+            compartment.detach_kernel(piece, VIEW as usize).unwrap();
+        }
+    }
+
     /// A page of the kernel's that nobody used has no memory, and to take it up would give it some.
     #[test]
     fn x_nfr4_the_pages_of_a_piece_that_are_named_are_taken_up_and_no_other_comes_to_be() {
@@ -1206,19 +1305,7 @@ mod tests {
             for page in [0, 1, 5] {
                 maker.write(piece + page * PAGE, b"used").unwrap();
             }
-            let (handle, _) = maker.piece(piece).unwrap();
-            let mut own = std::ptr::null_mut();
-            // SAFETY: the handle is the maker's, and the new one is given to the other.
-            unsafe {
-                let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
-                let same = windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
-                let from = handle as windows_sys::Win32::Foundation::HANDLE;
-                let made = windows_sys::Win32::Foundation::DuplicateHandle(
-                    me, from, me, &mut own, 0, 0, same,
-                );
-                assert_ne!(made, 0);
-                theirs.give(piece, own as usize).unwrap();
-            }
+            give_to(&maker, &theirs, piece);
         }
         const THERE: u16 = 0b10_0011;
         assert_eq!(maker.piece_held(2 * VIEW), THERE);

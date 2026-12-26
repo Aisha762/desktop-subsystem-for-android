@@ -149,7 +149,24 @@ pub(super) struct Inside {
 unsafe fn attach(process: &Process, channel: &Channel, from: u64) -> Result<(), Failure> {
     spent::cycled(channel, On::Running);
     let began = spent::clock();
-    let (compartment, pool) = (&process.compartment, &process.pool);
+    // SAFETY: the caller's contract.
+    unsafe { attach_piece(&process.compartment, &process.pool, from) }?;
+    spent::attached(channel, began);
+    Ok(())
+}
+
+/// As [`attach`], which counts it. This is the one place that says how a piece is attached: what of the
+/// kernel's is one view for its whole length ([`Pool::block`]) is attached whole, or the rest of it would
+/// count as attached and never be found.
+///
+/// # Safety
+///
+/// As for [`attach`].
+unsafe fn attach_piece(
+    compartment: &Compartment,
+    pool: &dsx_memory::Pool,
+    from: u64,
+) -> Result<(), dsx_syscall::Error> {
     match pool.block().is_some_and(|block| block.all.contains(&from)) {
         // SAFETY: the caller's contract.
         true => unsafe {
@@ -158,9 +175,7 @@ unsafe fn attach(process: &Process, channel: &Channel, from: u64) -> Result<(), 
         // SAFETY: the pool has all addresses of the kernel's memory for as long as the process lives,
         // and a piece that goes leaves its own reserved.
         false => unsafe { host::attach(compartment, pool, from) },
-    }?;
-    spent::attached(channel, began);
-    Ok(())
+    }
 }
 
 /// Whether byte `from` of the kernel's addresses is in the room behind its memory where its own process
