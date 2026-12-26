@@ -480,7 +480,7 @@ unsafe impl partition::Hypervisor for Partition {
     /// about 12 us a page; here it takes less than 1 us (measured on Windows 11 build 26300).
     ///
     /// Pages the host wrote to its disk are left for the code's touch: it may never come.
-    fn populate(&self, ranges: &[(u64, u64)], write: bool) {
+    fn populate(&self, ranges: &[(u64, u64)], write: bool) -> Result<(), Error> {
         const AVOID_HARD_FAULTS: u32 = 1 << 1;
         static ADVISE: OnceLock<Option<Advise>> = OnceLock::new();
         let advise = ADVISE.get_or_init(|| {
@@ -490,7 +490,10 @@ unsafe impl partition::Hypervisor for Partition {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, Advise>(found)
             })
         });
-        let Some(advise) = advise else { return };
+        // A host that has no such call takes every page up at the touch.
+        let Some(advise) = advise else {
+            return Ok(());
+        };
         let ranges: Vec<WHV_MEMORY_RANGE_ENTRY> = (ranges.iter())
             .map(|&(at, len)| WHV_MEMORY_RANGE_ENTRY {
                 GuestAddress: at,
@@ -521,11 +524,16 @@ unsafe impl partition::Hypervisor for Partition {
             })
         };
         // One page that is on the disk alone fails the call, and the ranges behind it are left.
-        if ask(&ranges) < 0 && ranges.len() > 1 {
-            for one in ranges.chunks(1) {
-                ask(one);
-            }
+        let done = ask(&ranges);
+        if done < 0 && ranges.len() > 1 {
+            // The last one that failed says why.
+            let failed = (ranges.chunks(1)).fold(0, |last, one| match ask(one) {
+                code if code < 0 => code,
+                _ => last,
+            });
+            return check("WHvAdviseGpaRange", failed);
         }
+        check("WHvAdviseGpaRange", done)
     }
 
     fn make(&self, index: u32) -> Result<(), Error> {

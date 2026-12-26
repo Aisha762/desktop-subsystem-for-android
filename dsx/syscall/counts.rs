@@ -135,6 +135,8 @@ pub enum Work {
     /// told to forget where pages were, with the time until all had, and those taken out for it.
     Filled,
     Filling,
+    /// The calls for that after which some pages were left for the code's touch.
+    Unfilled,
     Forgot,
     Forgetting,
     Canceled,
@@ -188,7 +190,7 @@ pub enum Work {
     LeftWithoutPiece,
     LeftNoCall,
 }
-const WORKS: usize = 77;
+const WORKS: usize = 78;
 
 #[repr(C)]
 struct Number {

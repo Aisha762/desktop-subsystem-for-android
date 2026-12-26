@@ -580,6 +580,9 @@ impl std::fmt::Display for Told<'_> {
             if count(times) != 0 {
                 write!(to, ", {name} {} in {} us", count(times), us(took))?;
             }
+            if name == "pages taken up" && count(Work::Unfilled) != 0 {
+                write!(to, " but for {} that failed", count(Work::Unfilled))?;
+            }
         }
         if count(Work::Canceled) != 0 {
             write!(to, ", {} stopped to forget", count(Work::Canceled))?;

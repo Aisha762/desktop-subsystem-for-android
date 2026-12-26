@@ -136,8 +136,11 @@ pub(crate) unsafe trait Hypervisor: Sized + Send + Sync {
 
     /// Has the hypervisor take up pages the code was just given, before the code touches them:
     /// `ranges` of the partition, each with its length, in one call. A hypervisor that takes them
-    /// up only at the touch has nothing to do.
-    fn populate(&self, _ranges: &[(u64, u64)], _write: bool) {}
+    /// up only at the touch has nothing to do. An error when it did not take up some of them, which it
+    /// then does at the touch. All of them are attached ([`Hypervisor::map`]).
+    fn populate(&self, _ranges: &[(u64, u64)], _write: bool) -> Result<(), Error> {
+        Ok(())
+    }
 
     /// Makes processor `index`, one where none is.
     fn make(&self, index: u32) -> Result<(), Error>;
@@ -292,7 +295,7 @@ pub struct Compartment<H: Hypervisor> {
     /// Where the one who tells waits for the threads that were inside.
     followed: (Mutex<()>, Condvar),
     #[cfg(feature = "counts")]
-    settling: [AtomicU64; 5],
+    settling: [AtomicU64; 6],
 }
 
 /// What a compartment's settling was made of since it was asked before. Times are in nanoseconds.
@@ -307,6 +310,8 @@ pub struct Settling {
     pub forgot: u64,
     pub forgetting: u64,
     pub canceled: u64,
+    /// Of the first, the calls after which some of the pages were not taken up.
+    pub unfilled: u64,
 }
 
 /// Keeps the compartment from resting.
@@ -459,7 +464,7 @@ impl<H: Hypervisor> Compartment<H> {
     /// What settling was made of since this was asked before.
     #[cfg(feature = "counts")]
     pub fn settling(&self) -> Settling {
-        let [filled, filling, forgot, forgetting, canceled] =
+        let [filled, filling, forgot, forgetting, canceled, unfilled] =
             (self.settling.each_ref()).map(|sum| sum.swap(0, Ordering::Relaxed));
         Settling {
             filled,
@@ -467,6 +472,7 @@ impl<H: Hypervisor> Compartment<H> {
             forgot,
             forgetting,
             canceled,
+            unfilled,
         }
     }
 
@@ -705,14 +711,47 @@ impl<H: Hypervisor> Compartment<H> {
                     .filter(|one| one.write == write)
                     .map(|one| (one.at, one.len))
                     .collect();
-                if !ranges.is_empty() {
-                    partition.hypervisor.populate(&ranges, write);
-                }
+                self.populate(partition, &ranges, write);
             }
             #[cfg(feature = "counts")]
             self.took(0, from);
         }
         given.clear();
+    }
+
+    /// Has the hypervisor take up `ranges`, each attached first if the partition does not have it yet: what
+    /// was attached while the compartment rested, or before it did, is given to the partition only as
+    /// something is to be done with it, and the hypervisor takes up nothing where it knows of nothing.
+    fn populate(&self, partition: &Partition<H>, ranges: &[(u64, u64)], write: bool) {
+        if ranges.is_empty() {
+            return;
+        }
+        let late = ranges.iter().try_for_each(|&(at, len)| {
+            // One range may be in more than one region.
+            let mut starts: Vec<u64> = (self.regions().range(at..at + len))
+                .map(|(&start, _)| start)
+                .collect();
+            starts.push(at);
+            (starts.into_iter()).try_for_each(|at| self.attach_late(partition, at).map(drop))
+        });
+        let done = late.and_then(|()| partition.hypervisor.populate(ranges, write));
+        // The code's touch does it then, which is right and slow, so a build that counts says so.
+        #[cfg(feature = "counts")]
+        if let Err(why) = done {
+            static FAILED: AtomicU64 = AtomicU64::new(0);
+            self.settling[5].fetch_add(1, Ordering::Relaxed);
+            let times = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if times.is_power_of_two() {
+                eprintln!(
+                    "process {}: pages were not taken up {times} times so far, now {} ranges to {}: {why}",
+                    std::process::id(),
+                    ranges.len(),
+                    if write { "write" } else { "read" }
+                );
+            }
+        }
+        #[cfg(not(feature = "counts"))]
+        let _ = done;
     }
 
     /// Has the hypervisor take up the pages in `ranges` of the compartment, each where it begins and how
@@ -721,7 +760,11 @@ impl<H: Hypervisor> Compartment<H> {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn take_up_now(&self, ranges: &[(u64, u64)]) {
         if let (Some(partition), false) = (&*self.partition(), ranges.is_empty()) {
-            partition.hypervisor.populate(ranges, true);
+            #[cfg(feature = "counts")]
+            let from = std::time::Instant::now();
+            self.populate(partition, ranges, true);
+            #[cfg(feature = "counts")]
+            self.took(0, from);
         }
     }
 
@@ -1234,8 +1277,9 @@ mod tests {
         fn unmap(&self, _: u64, _: u64) -> Result<(), Error> {
             Ok(())
         }
-        fn populate(&self, ranges: &[(u64, u64)], write: bool) {
+        fn populate(&self, ranges: &[(u64, u64)], write: bool) -> Result<(), Error> {
             TAKEN_UP.with_borrow_mut(|calls| calls.push((ranges.to_vec(), write)));
+            Ok(())
         }
         fn make(&self, _: u32) -> Result<(), Error> {
             match REFUSES.get() {
@@ -1333,6 +1377,32 @@ mod tests {
         made.release(memory).unwrap();
         made.settle().unwrap();
         assert!(TAKEN_UP.take().is_empty(), "nothing new, and nothing gone");
+    }
+
+    /// What was attached while the compartment rested, or before, is the partition's before the hypervisor
+    /// is to take any of it up.
+    #[test]
+    fn x_nfr4_what_was_attached_as_the_compartment_rested_is_there_as_it_is_taken_up() {
+        let (compartment, _page) = with_a_page::<false>();
+        let mut pages = Pages::new(4);
+        let memory = pages.bytes_mut().as_mut_ptr();
+        assert!(compartment.rest(Duration::ZERO).unwrap());
+        for (index, at) in [2 << 30, (2 << 30) + 2 * PAGE].into_iter().enumerate() {
+            // SAFETY: the pages outlive the compartment's use of them, which runs nothing.
+            unsafe {
+                let memory = memory.add(index * 2 * PAGE as usize);
+                compartment.attach_addresses(at, memory, 2 * PAGE as usize)
+            }
+            .unwrap();
+        }
+        let _awake = compartment.awake().unwrap();
+        TAKEN_UP.take();
+        // It begins in one region and ends in the other.
+        let range = ((2 << 30) + PAGE, 2 * PAGE);
+        compartment.take_up_now(&[range]);
+        assert_eq!(TAKEN_UP.take(), [(vec![range], true)]);
+        assert!((compartment.regions().range(2 << 30..)).all(|(_, region)| region.there));
+        assert_eq!(compartment.regions().range(2 << 30..).count(), 2);
     }
 
     /// Threads that run one after another at once have a processor each, unless the host has nothing

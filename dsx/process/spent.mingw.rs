@@ -172,6 +172,7 @@ impl Passed {
                 (Work::Same, self.calls[CALLS + SAME].0),
                 (Work::Filled, self.settling.filled),
                 (Work::Filling, self.settling.filling),
+                (Work::Unfilled, self.settling.unfilled),
                 (Work::Forgot, self.settling.forgot),
                 (Work::Forgetting, self.settling.forgetting),
                 (Work::Canceled, self.settling.canceled),
