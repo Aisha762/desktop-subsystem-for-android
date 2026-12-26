@@ -9,6 +9,8 @@
 #[cfg_attr(target_os = "macos", path = "peer.macos.rs")]
 mod host;
 
+#[cfg(target_os = "linux")]
+pub use host::Gives;
 #[cfg(windows)]
 pub use host::Right;
 #[cfg(target_os = "macos")]
@@ -27,6 +29,14 @@ impl Peer {
     #[cfg(target_os = "linux")]
     pub fn of(child: &Child) -> Result<Self> {
         host::Peer::of(child).map(Self)
+    }
+
+    /// As [`Peer::of`], for a process that is only being started, and hands over its own memory once it has
+    /// one: the file of its `/proc/self/mem`, opened for reading, which `gives` returns once and from then on
+    /// not again. Until then nothing of the process is read or written, and every such call fails.
+    #[cfg(target_os = "linux")]
+    pub fn that_gives(child: &Child, gives: Gives) -> Result<Self> {
+        host::Peer::that_gives(child, gives).map(Self)
     }
 
     /// The process with the host's number `id`: a child of this one that nobody waited for yet, or this

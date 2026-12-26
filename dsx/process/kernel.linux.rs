@@ -38,7 +38,7 @@ use dsx_syscall::{Channel, Request};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut, Range};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -214,29 +214,6 @@ type Kept = Arc<Mutex<Option<Vec<Box<dyn Send + Sync>>>>>;
 fn let_go_of(kept: &Kept) {
     let gone = locked(kept).take();
     drop(gone);
-}
-
-/// Starts `command` as a process whose memory is its own once this returns.
-///
-/// The host lets who starts a program go on as soon as the new process needs the starter's memory no more,
-/// which is a moment before it has its own: whoever names its memory in between, by its number or by
-/// `/proc`, gets the starter's. The descriptors that a program does not take along are closed after that, so
-/// the end of a pipe that only the new process had says when it is over.
-fn spawned(command: &mut Command) -> Result<Child> {
-    let mut ends = [0; 2];
-    // SAFETY: `ends` has room for the two descriptors.
-    checked(unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } as libc::c_long)?;
-    // SAFETY: made just now, and this function's own.
-    let [mut over, held] = ends.map(|end| unsafe { File::from_raw_fd(end) });
-    let mut child = command.spawn()?;
-    drop(held);
-    // Nobody writes there: it ends, whatever came of the process.
-    if let Err(error) = over.read_to_end(&mut Vec::new()) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    Ok(child)
 }
 
 /// What the process `pid` runs and has mapped at `at`, in the host's words, for a message, with the flags of that
@@ -743,12 +720,16 @@ impl Guest {
         crate::registers::before_program()?;
         // Nothing of this process's runs in the new one before its program. So the host need not copy
         // this process's memory map for it, while whose every change waits, nor each page that is written
-        // here meanwhile: the two share it until the program is there.
-        let mut child = spawned(&mut command)?;
+        // here meanwhile: the two share it until the program is there. It is this process's memory that the
+        // new one's number names until then, a moment longer than the host has this thread wait. So none of
+        // its memory is named before it hands its own over.
+        let mut child = command.spawn()?;
         // What was made for the process ends with it: no other has the ends that it writes.
         drop((ours, command, image, leaders, mappers, empty));
         let pid = child.id() as libc::pid_t;
-        let ready = Peer::of(&child).and_then(|peer| {
+        let its = mapper.clone();
+        let gives = Box::new(move || its.memory());
+        let ready = Peer::that_gives(&child, gives).and_then(|peer| {
             let room = Room::new(start.own_at + layout.room, pool.len());
             let peer = Arc::new(peer);
             let mut space = AddressSpace::new(mapper.calls(&peer, room), room)?;
@@ -1674,39 +1655,25 @@ mod tests {
         Guest::start(Path::new("/bin/cat"), begin, Asked::default()).unwrap()
     }
 
-    /// The memory that is named by a new process's number is its own from the start, and never this one's.
+    /// Nothing of a process is read or written before it handed its memory over: until then its number may name
+    /// this process's memory. The program here never does.
     #[test]
-    fn nfr5_a_process_that_was_just_started_has_its_own_memory() {
-        // A page of this process alone, at an address where a program has nothing.
-        // SAFETY: a new mapping, wherever the host chooses.
-        let mine = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                PAGE as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(mine, libc::MAP_FAILED);
-        // SAFETY: the page was made above.
-        unsafe { mine.cast::<[u8; 8]>().write(*b"starters") };
-        let own = std::fs::read_link("/proc/self/exe").unwrap();
-        for round in 0..200 {
-            let mut command = Command::new("/bin/cat");
-            command.stdin(Stdio::piped()).stdout(Stdio::null());
-            let mut child = spawned(&mut command).unwrap();
-            let runs = std::fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
-            let mut found = [0; 8];
-            let read = (Peer::of(&child).unwrap()).read(mine as u64, &mut found);
-            child.kill().unwrap();
-            child.wait().unwrap();
-            assert_ne!(runs, own, "round {round}");
-            assert!(read.is_err() || &found != b"starters", "round {round}");
+    fn nfr5_no_memory_is_named_of_a_process_that_has_not_handed_its_own_over() {
+        let guest = process();
+        let mut mine = *b"this process's own";
+        let at = mine.as_mut_ptr() as u64;
+        let mut found = [0; 18];
+        for refused in [
+            guest.peer.read(at, &mut found),
+            guest.peer.read_allowed(at, &mut found),
+            guest.peer.fill(at - at % PAGE, PAGE),
+            guest.peer.write(at, &[0; 18]),
+        ] {
+            let kind = refused.map_err(|error| error.kind());
+            assert_eq!(kind, Err(ErrorKind::NotConnected));
         }
-        // SAFETY: as above, and nothing uses it any more.
-        unsafe { libc::munmap(mine, PAGE as usize) };
+        assert_eq!(found, [0; 18]);
+        assert_eq!(std::hint::black_box(&mine), b"this process's own");
     }
 
     /// What a message says of a process's memory: what it runs, and the mapping of the address or that

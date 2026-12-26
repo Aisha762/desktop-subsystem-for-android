@@ -148,13 +148,33 @@ pub(crate) struct Mapper {
     pool: Arc<Pool>,
     /// This process's descriptors of the files it was given.
     files: Mutex<BTreeMap<u32, RawFd>>,
+    /// The process's memory, which is the first that it says ([`give_memory`]), until it is taken.
+    memory: Mutex<Said<OwnedFd>>,
     /// What the process offered before anything of the guest's ran ([`offer`]), until it is taken.
     offered: OnceLock<Mutex<Option<Outside>>>,
 }
 
+/// Something that a process says once.
+enum Said<T> {
+    NotYet,
+    /// `None` once it was taken.
+    Came(Option<T>),
+}
+
+/// Hands the calling process's memory over, for the kernel's process to read, as the first thing that goes over
+/// the mapper's socket. This process has run its own program since before, so the memory it opens as its own is the
+/// one it keeps. No descriptor of it stays here.
+pub(crate) fn give_memory(socket: &OwnedFd) -> Result<()> {
+    let memory = File::open("/proc/self/mem")?;
+    send(socket, &[MEMORY], Some(memory.as_raw_fd()))
+}
+
+/// What the message with the memory says, which is nothing that [`offer`] says.
+const MEMORY: u8 = 0xff;
+
 /// Has the kernel's process change the memory of the calling process by itself from now on, where the
 /// host lets it ([`dsx_memory::outside`]). The mapper's socket is the process's `socket`, over which
-/// nothing went yet. No descriptor of it stays here. Whether the right to write is changed so too, and
+/// only [`give_memory`] sent something yet. No descriptor of it stays here. Whether the right to write is changed so too, and
 /// whether pages are taken away.
 pub(crate) fn offer(socket: &OwnedFd, away: Range<u64>) -> Result<[bool; 2]> {
     let Ok(memory) = dsx_memory::outside::offer() else {
@@ -203,15 +223,37 @@ impl Mapper {
             hand,
             pool: pool.clone(),
             files: Mutex::default(),
+            memory: Mutex::new(Said::NotYet),
             offered: OnceLock::new(),
         };
         Ok((mapper, given))
+    }
+
+    /// The process's memory ([`give_memory`]), to who asks first once it came.
+    pub(crate) fn memory(&self) -> Option<OwnedFd> {
+        match &mut *self.heard_memory() {
+            Said::NotYet => None,
+            Said::Came(memory) => memory.take(),
+        }
+    }
+
+    fn heard_memory(&self) -> MutexGuard<'_, Said<OwnedFd>> {
+        let mut memory = locked(&self.memory);
+        if matches!(*memory, Said::NotYet) {
+            // SAFETY: the socket is this value's.
+            if let Some((_, said)) = unsafe { receive(self.hand.socket.as_raw_fd(), 0, true) } {
+                *memory = Said::Came(said);
+            }
+        }
+        memory
     }
 
     /// What the process offered ([`offer`]). It did before the thread made its first call, which this is
     /// called after.
     fn offered(&self) -> MutexGuard<'_, Option<Outside>> {
         locked(self.offered.get_or_init(|| {
+            // That came first.
+            drop(self.heard_memory());
             // SAFETY: the socket is this value's.
             let first = unsafe { receive(self.hand.socket.as_raw_fd(), 0, true) };
             let outside = |(said, memory): ([u8; 4], Option<_>)| {
@@ -897,6 +939,7 @@ mod tests {
         let pages_at = room(PAGES_LEN as u64);
         let (mapper, given) = Mapper::new(&pool, pages_at, room(STACK)).unwrap();
         let own = Room::new(room(Room::len_for(POOL_LEN)), POOL_LEN);
+        give_memory(&given.socket).unwrap();
         if offers {
             offer(&given.socket, own.away()).unwrap();
         }
