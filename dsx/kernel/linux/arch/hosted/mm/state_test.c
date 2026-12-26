@@ -18,8 +18,6 @@
 #include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
 
-#include <trace/events/oom.h>
-
 #include <asm/host.h>
 #include <asm/state.h>
 
@@ -58,11 +56,14 @@ static bool __init told(unsigned long state)
 	return right;
 }
 
-/* Writes the value of the running process as Android does. */
+/*
+ * The running process has the value `adj` from now on. The trace point that a write by Android goes by
+ * leaves out who is still between vfork and a program of its own, as every kernel thread looks to be.
+ */
 static void __init write_adj(short adj)
 {
 	WRITE_ONCE(current->signal->oom_score_adj, adj);
-	trace_oom_score_adj_update(current);
+	hosted_state_tell(current, current->mm);
 }
 
 /* `mm` runs a program whose file is called `name` from now on. */
