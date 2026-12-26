@@ -5,7 +5,7 @@
 // The platform's constants keep the names its headers give them.
 #![allow(non_upper_case_globals)]
 
-use crate::counter::{host as counter, Counter, Unsure};
+use crate::counter::{host as counter, Unsure};
 use crate::packed::{bytes_of, bytes_of_mut, Packed};
 use crate::partition::{self, Ran};
 use crate::steps::Steps;
@@ -174,15 +174,15 @@ impl Partition {
         })
     }
 
-    /// What the counter of processor `index` has more than the host's, as
-    /// [`counter::difference`] finds out. The code for that runs on the processor in real mode,
+    /// Has `asks` ask the code of a line that processor `index` runs, for what its counter has more than
+    /// the host's: it is given the line, and what runs the code. That runs on the processor in real mode,
     /// in a page at address 0, where a compartment has nothing: the thread whose registers are
     /// there finds them as they were, or, with the outer error, cannot go on.
-    fn difference(
+    fn asked<T>(
         &self,
         index: u32,
-        host: &Counter,
-    ) -> Result<Result<counter::Bounds, Unsure>, Error> {
+        asks: impl FnOnce(&counter::Line, &mut dyn FnMut() -> Result<(), Error>) -> T,
+    ) -> Result<T, Error> {
         let kept = self.values(index)?;
         let line = counter::Line::new();
         let at = (&raw const *line).cast_mut().cast();
@@ -190,10 +190,23 @@ impl Partition {
         // SAFETY: the line outlives its place in the partition, which ends below. What both
         // sides write in it is atomic.
         unsafe { partition::Hypervisor::map(self, 0, at, len, true) }?;
-        let found = counter::difference(host, &line, || self.halts(index));
+        let found = asks(&line, &mut || self.halts(index));
         partition::Hypervisor::unmap(self, 0, len)?;
         self.set_values(index, &kept)?;
         Ok(found)
+    }
+
+    /// Whether the counters of the computer's own processors are as near each other as `within` has room
+    /// for, as processor `index` finds them ([`counter::even`]).
+    pub(crate) fn even(
+        &self,
+        index: u32,
+        within: &counter::Within,
+    ) -> Result<Result<(), Unsure>, Error> {
+        self.asked(index, |line, answers| {
+            let found = counter::difference(within, line, answers)?;
+            counter::even(within, found, line, answers)
+        })
     }
 
     /// Has processor `index` say beside its counter by how much that is behind the host's, with
@@ -204,10 +217,10 @@ impl Partition {
         &self,
         index: u32,
         clock: u32,
-        host: &Counter,
+        within: &counter::Within,
     ) -> Result<Result<(u32, bool), Unsure>, Error> {
         (self.steps).time("comparing the counters", || {
-            self.compared(index, clock, host)
+            self.compared(index, clock, within)
         })
     }
 
@@ -216,11 +229,14 @@ impl Partition {
         &self,
         index: u32,
         clock: u32,
-        host: &Counter,
+        within: &counter::Within,
     ) -> Result<Result<(u32, bool), Unsure>, Error> {
         let mut written = false;
         let lag = loop {
-            match self.difference(index, host)?.map(|bounds| bounds.lag()) {
+            let found = self.asked(index, |line, answers| {
+                counter::difference(within, line, answers)
+            })?;
+            match found.map(|bounds| bounds.lag()) {
                 Err(why) => return Ok(Err(why)),
                 Ok(Some(lag)) => break lag,
                 Ok(None) if written => {
@@ -228,7 +244,7 @@ impl Partition {
                     return Ok(Err(Unsure::Failed(why.into())));
                 }
                 Ok(None) => {
-                    self.set_word(index, WHvX64RegisterTsc, (host.now)())?;
+                    self.set_word(index, WHvX64RegisterTsc, (within.counter.now)())?;
                     written = true;
                 }
             }
@@ -696,7 +712,7 @@ unsafe impl partition::Hypervisor for Partition {
     /// computer slept. No page of the time says either, so the code then asks its kernel for the
     /// time.
     fn set_clock(&self, index: u32, clock: u32) -> Result<bool, Error> {
-        let Some(host) = counter::counter() else {
+        let Some(within) = counter::within() else {
             return Ok(true);
         };
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
@@ -704,11 +720,11 @@ unsafe impl partition::Hypervisor for Partition {
             Some((then, Some(said))) if then == clock => Some(said),
             Some(_) => {
                 drop(first);
-                let told = self.tells(index, clock, &host)?;
+                let told = self.tells(index, clock, &within)?;
                 told.ok().map(|(said, _)| said)
             }
             None => {
-                let told = self.tells(index, clock, &host)?.ok();
+                let told = self.tells(index, clock, &within)?.ok();
                 // What could not be told is not kept: it says something of the host now, and nothing of
                 // the counter.
                 if let Some((said, written)) = told {
@@ -984,15 +1000,19 @@ type SetArea = unsafe extern "system" fn(
 
 impl crate::compartment::Compartment {
     /// What the platform gives every compartment of this computer, as numbers for a process that
-    /// is to have one: none, since an x86-64 processor says all that is needed itself.
+    /// is to have one. An x86-64 processor says all that is needed itself but for how near the host's its
+    /// counter has to be known: each process waits for that long after it reads the time, so that it is
+    /// the same for all.
     pub fn platform() -> Result<Vec<u64>, Error> {
-        Ok(Vec::new())
+        Ok(vec![counter::told()])
     }
 
     /// Tells this process what [`Compartment::platform`](Self::platform) said in another one of
     /// this computer. `false` when the numbers are not that.
     pub fn know(platform: &[u64]) -> bool {
-        platform.is_empty()
+        let &[bounds] = platform else { return false };
+        counter::know(bounds);
+        true
     }
 }
 

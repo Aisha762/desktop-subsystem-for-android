@@ -818,7 +818,9 @@ fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
         assert_eq!(threads[0].run().unwrap(), Exit::Syscall);
         assert_eq!(threads[0].get(&[Reg::Rbx]).unwrap(), [0]);
         threads[0].wants_clock();
-        for _ in 0..1000 {
+        // Each way out of the compartment takes longer than the wait after a reading.
+        let mut last = 0;
+        for round in 0..1000 {
             for thread in &mut threads {
                 let before = (counter.now)();
                 assert_eq!(thread.run().unwrap(), Exit::Syscall);
@@ -836,6 +838,12 @@ fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
                     "{now} is too far behind {before}"
                 );
                 assert!(now <= after + counter.slack, "{now} is ahead of {after}");
+                assert!(now >= last, "{now} after {last}");
+                last = now;
+                // Nor does one that stood still for long read an earlier time than the others did.
+                if round % 250 == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
     }
