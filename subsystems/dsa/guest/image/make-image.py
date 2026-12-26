@@ -8735,7 +8735,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                 print(f"replacing {name} with the app built from apps/", flush=True)
                 data = default_apps_payloads.pop(name)
                 if name.endswith(SETTINGS_APK):
-                    data = edit_settings_apk(data, name, bluetooth=has_bluetooth, radio=has_radio)
+                    data = edit_settings_apk(data, name, bluetooth=has_bluetooth)
             else:
                 data = zin.read(name)
                 if name in PROP_FILES:
@@ -8770,7 +8770,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                 elif name == VENDOR_UEVENTD:
                     data = add_host_program_ueventd_rules(data.decode()).encode()
                 elif name.endswith(SETTINGS_APK):
-                    data = edit_settings_apk(data, name, bluetooth=has_bluetooth, radio=has_radio)
+                    data = edit_settings_apk(data, name, bluetooth=has_bluetooth)
                 elif name.endswith(tuple(BOOT_RECEIVER_FREE_APKS)):
                     data = edit_boot_receivers(data, name)
                 elif name == SERVICES_JAR:
