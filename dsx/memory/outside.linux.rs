@@ -30,6 +30,8 @@ pub const USER_MODE_ONLY: libc::c_int = 1;
 const VERSION: u64 = 0xaa;
 const TELLS_WRITES: u64 = 1 << 0;
 const SIGNALS: u64 = 1 << 7;
+/// What the host says of itself when it moves pages (Linux 6.8 and later), whoever asks.
+const MOVES: u64 = 1 << 16;
 
 /// What is looked after: pages that are not there, and those that may not be written.
 const MISSING: u64 = 1 << 0;
@@ -59,29 +61,45 @@ pub fn offer() -> Result<Outside> {
     }
     // SAFETY: made just now, and this function's own.
     let memory = unsafe { OwnedFd::from_raw_fd(made as RawFd) };
-    let start = |features| tell(&memory, START, &mut [VERSION, features, 0]);
-    let protects = match start(SIGNALS | TELLS_WRITES) {
-        Ok(()) => true,
+    // It answers with all that it has.
+    let start = |features| {
+        let mut asked = [VERSION, features, 0];
+        tell(&memory, START, &mut asked).map(|()| asked[1] & MOVES != 0)
+    };
+    let (protects, moves) = match start(SIGNALS | TELLS_WRITES) {
+        Ok(moves) => (true, moves),
         // The processor's page tables have no such thing in this kernel.
-        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => {
-            start(SIGNALS)?;
-            false
-        }
+        Err(error) if error.raw_os_error() == Some(libc::EINVAL) => (false, start(SIGNALS)?),
         Err(error) => return Err(error),
     };
-    Ok(Outside::of(memory, protects))
+    Ok(Outside {
+        memory,
+        protects,
+        moves,
+    })
 }
 
 /// The private memory of another process, to be changed from here.
 pub struct Outside {
     memory: OwnedFd,
     protects: bool,
+    moves: bool,
 }
 
 impl Outside {
-    /// For the memory of the process that made `memory` and found out what it `protects` ([`offer`]).
-    pub fn of(memory: OwnedFd, protects: bool) -> Self {
-        Self { memory, protects }
+    /// For the memory of the process that made `memory` and found out what it `protects` ([`offer`]),
+    /// and whether it `moves` pages.
+    pub fn of(memory: OwnedFd, protects: bool, moves: bool) -> Self {
+        Self {
+            memory,
+            protects,
+            moves,
+        }
+    }
+
+    /// Whether pages can be moved from here ([`Outside::take`]).
+    pub fn moves(&self) -> bool {
+        self.moves
     }
 
     /// The descriptor, for the process that made it to give away.
@@ -139,7 +157,7 @@ impl Outside {
 
     /// Moves what is there of the pages from `at` to `to`, where none are and which is looked after too:
     /// whoever touches them finds them gone, wherever it runs. An error leaves some of them where they
-    /// were. It is always one before Linux 6.8.
+    /// were.
     pub fn take(&self, at: u64, to: u64, len: u64) -> Result<()> {
         const HOLES_TOO: u64 = 1 << 1;
         in_parts(len, |done| {

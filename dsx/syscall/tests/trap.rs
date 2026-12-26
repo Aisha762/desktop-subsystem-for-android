@@ -383,6 +383,7 @@ fn fr49_a_guest_thread_reaches_the_guest_kernel_and_its_passed_reads_do_not() {
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -481,6 +482,7 @@ fn fr49_a_kick_before_a_thread_has_its_code_takes_it_to_the_kernel() {
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -523,6 +525,7 @@ fn nfr5_a_thread_told_to_end_rings_once_it_uses_its_pages_no_more() {
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -589,6 +592,7 @@ fn fr49_a_futex_call_the_guest_kernel_took_waits_in_the_hosts_queue_and_a_stop_e
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -751,6 +755,7 @@ fn fr49_a_passed_call_that_finds_no_memory_or_must_end_goes_to_the_guest_kernel(
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -844,6 +849,7 @@ fn nfr5_a_fault_in_the_handler_says_where_it_was() {
             // As with a mistake of the host's code: whether a read passes is looked up there.
             descriptors: NOTHING_AT as *const u8,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();
@@ -874,6 +880,7 @@ fn fr21_nfr5_a_guest_process_that_cannot_go_on_rings_with_its_thread_and_waits()
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell,
         })
         .unwrap();
@@ -918,6 +925,7 @@ fn fr49_a_call_the_guests_kernel_has_a_thread_make_leaves_the_process_alive() {
             host: HOST,
             descriptors: table,
             rights_from_outside: false,
+            moves_from_outside: false,
             bell: -1,
         })
         .unwrap();

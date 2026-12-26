@@ -780,7 +780,7 @@ fn run(start: Start) -> std::result::Result<Infallible, Failure> {
     // The first of the numbers that go is the lowest free one from now on: what comes to the thread that
     // maps has it ([`hands`]).
     close(PROGRAM, Some(MAPPER[1]))?;
-    let rights_from_outside = {
+    let [rights_from_outside, moves_from_outside] = {
         // SAFETY: the kernel's process gave it, and it is closed once the mapper has its own.
         let socket = unsafe { OwnedFd::from_raw_fd(MAPPER[2]) };
         let room = Room::new(host_at + layout.room, start.pool_len);
@@ -792,6 +792,7 @@ fn run(start: Start) -> std::result::Result<Infallible, Failure> {
         host: host_at..host_at + layout.clock,
         descriptors: table_at as *const u8,
         rights_from_outside,
+        moves_from_outside,
         bell: crate::crash::host::bell(),
     })?;
     // Without it the host takes no filter from a guest thread.

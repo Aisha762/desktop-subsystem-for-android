@@ -154,21 +154,22 @@ pub(crate) struct Mapper {
 
 /// Has the kernel's process change the memory of the calling process by itself from now on, where the
 /// host lets it ([`dsx_memory::outside`]). The mapper's socket is the process's `socket`, over which
-/// nothing went yet. No descriptor of it stays here. Whether the right to write is changed so too.
-pub(crate) fn offer(socket: &OwnedFd, away: Range<u64>) -> Result<bool> {
+/// nothing went yet. No descriptor of it stays here. Whether the right to write is changed so too, and
+/// whether pages are taken away.
+pub(crate) fn offer(socket: &OwnedFd, away: Range<u64>) -> Result<[bool; 2]> {
     let Ok(memory) = dsx_memory::outside::offer() else {
         // The mapper does all of it then.
-        return Ok(false);
+        return Ok([false; 2]);
     };
     let protects = memory.protects();
-    // Without it nothing can be moved there, which the kernel's process finds at the first page.
-    let _ = look_after_away(&memory, away);
+    // Without the place nothing can be moved there.
+    let moves = memory.moves() && look_after_away(&memory, away).is_ok();
     send(
         socket,
-        &[u8::from(protects)],
+        &[u8::from(protects), u8::from(moves)],
         Some(memory.descriptor().as_raw_fd()),
     )?;
-    Ok(protects)
+    Ok([protects, moves])
 }
 
 /// Has pages be able to come to `away` from outside ([`dsx_memory::Room::away`]).
@@ -213,8 +214,9 @@ impl Mapper {
         locked(self.offered.get_or_init(|| {
             // SAFETY: the socket is this value's.
             let first = unsafe { receive(self.hand.socket.as_raw_fd(), 0, true) };
-            let outside =
-                |(said, memory): ([u8; 4], Option<_>)| Some(Outside::of(memory?, said[0] != 0));
+            let outside = |(said, memory): ([u8; 4], Option<_>)| {
+                Some(Outside::of(memory?, said[0] != 0, said[1] != 0))
+            };
             Mutex::new(first.and_then(outside))
         }))
     }

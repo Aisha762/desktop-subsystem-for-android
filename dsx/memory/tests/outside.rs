@@ -347,7 +347,11 @@ fn nfr1_a_process_meets_what_was_done_to_its_memory_from_outside() {
         assert!(!what.to_string_lossy().contains("userfaultfd"), "{what:?}");
     }
 
-    let memory = Outside::of(offered, other.told.protects.load(Ordering::Relaxed) != 0);
+    let memory = Outside::of(
+        offered,
+        other.told.protects.load(Ordering::Relaxed) != 0,
+        false,
+    );
     println!(
         "Linux {kernel}: pages from outside, the right to write {}",
         if memory.protects() { "too" } else { "not" }

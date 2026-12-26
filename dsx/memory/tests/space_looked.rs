@@ -616,17 +616,7 @@ fn nfr1_what_goes_from_a_program_with_threads_waits_for_no_thread() {
     }
     let mut g = guest_with(true, true);
     let place = g.space.room().away();
-    let moves = {
-        // SAFETY: the structure is plain data, and the call fills it.
-        let release = unsafe {
-            let mut name: libc::utsname = std::mem::zeroed();
-            assert_eq!(libc::uname(&mut name), 0);
-            let release = std::ffi::CStr::from_ptr(name.release.as_ptr());
-            release.to_string_lossy().into_owned()
-        };
-        let mut parts = release.split('.').map(|it| it.parse::<u32>().unwrap_or(0));
-        (parts.next(), parts.next()) >= (Some(6), Some(8))
-    };
+    let moves = offer().unwrap().moves();
     let (at, pages) = (g.page(3), 5);
     for round in 1..=40u8 {
         g.asks(&[own(at, pages, 0, BOTH)]);

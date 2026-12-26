@@ -79,6 +79,8 @@ pub struct Setup {
     /// Whether the kernel's process takes and gives back the right to write to the process's memory
     /// itself, with no thread of the process ([`dsx_memory::outside`]).
     pub rights_from_outside: bool,
+    /// Whether it takes pages away itself too.
+    pub moves_from_outside: bool,
     /// The process's bell, where somebody writes down what a process was doing that cannot go
     /// on: its kernel's process hears of it there, and ends it. -1 where nobody does.
     pub bell: i32,
@@ -299,9 +301,9 @@ impl State {
     }
 
     /// The kernel is told of munmap() next. Whoever changes the process's memory sleeps on when this
-    /// thread did what was to do the last time.
-    fn unmaps(&mut self) {
-        if self.empties {
+    /// thread did what was to do the last time, or where nobody is needed for it (`moves`).
+    fn unmaps(&mut self, moves: bool) {
+        if self.empties || moves {
             self.channel.kernel_changes();
         }
         self.unmaps = true;
@@ -907,7 +909,7 @@ extern "C" fn on_sigsys(_signal: i32, info: *mut libc::siginfo_t, context: *mut 
             }
             if matches!(&request, Request::Syscall(call) if call.number == libc::SYS_munmap as u64)
             {
-                trapped.state.unmaps();
+                trapped.state.unmaps(process.setup.moves_from_outside);
             }
             if matches!(&request, Request::Syscall(call) if closes(call, &process.descriptors())) {
                 trapped.state.channel.descriptor_goes();

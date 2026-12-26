@@ -87,8 +87,6 @@ struct Away {
     used: u64,
     /// The process was asked to give those back, and may be at it.
     going: bool,
-    /// Whether a page was ever moved there: the host can, then.
-    works: bool,
 }
 
 /// The calls of an address space, some of them made from here.
@@ -174,7 +172,6 @@ impl Looked {
             len: away.end - away.start,
             used: 0,
             going: false,
-            works: false,
         });
         self
     }
@@ -205,17 +202,8 @@ impl Looked {
                 }
                 Due::Rights { write } => self.change_rights(outside, at, len, write),
                 Due::Away { to } => {
-                    let moved = outside.take(at, to, len);
-                    // Some pages the host moves for nobody, and an older one moves none.
-                    let busy = (moved.as_ref().err()).is_some_and(|error| {
-                        matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
-                    });
-                    let works = moved.is_ok() || busy;
-                    self.away = self.away.take().filter(|away| works || away.works);
-                    if let Some(away) = &mut self.away {
-                        away.works = true;
-                    }
-                    moved.or_else(|_| {
+                    // Some pages the host moves for nobody.
+                    outside.take(at, to, len).or_else(|_| {
                         self.inner.empty(at, len)?;
                         self.inner.finish()
                     })
@@ -277,7 +265,8 @@ impl Looked {
 
     /// Whether the pages from `at`, which are there, are to be moved away once the process made its calls.
     fn goes_away(&mut self, at: u64, len: u64) -> Result<bool> {
-        let Some(away) = &mut self.away else {
+        let moves = self.outside.as_ref().is_some_and(Outside::moves);
+        let Some(away) = self.away.as_mut().filter(|_| moves) else {
             return Ok(false);
         };
         if len > away.len {
