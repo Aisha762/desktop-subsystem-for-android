@@ -652,8 +652,9 @@ mod tests {
     fn fr49_a_processor_says_no_more_than_its_counter_is_behind() {
         let lag = |high| Bounds { low: high, high }.lag();
         assert_eq!(lag(0), Some(0));
-        assert_eq!(lag(-63), Some(0));
-        assert_eq!(lag(-6_500), Some(101));
+        assert_eq!(lag(-31), Some(0));
+        assert_eq!(lag(-32), Some(1));
+        assert_eq!(lag(-6_500), Some(203));
         assert_eq!(lag(1), None, "it is ahead");
         let most = 1 << (LAG_BITS + LAG_GRAIN);
         assert_eq!(lag(-(most - 1)), Some((1 << LAG_BITS) - 1));
