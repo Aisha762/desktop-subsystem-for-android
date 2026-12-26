@@ -502,6 +502,14 @@ impl Thread<'_> {
         self.host.left_for_host()
     }
 
+    /// How often since this was asked before the code had to ask its kernel for the time, how often
+    /// it was then told how the processor's counter goes with the host's, and how often that could not be
+    /// told.
+    #[cfg(feature = "counts")]
+    pub fn clock_asked(&self) -> [u64; 3] {
+        self.host.clock_asked()
+    }
+
     /// The host's part of the thread, for this package's own tests of a hypervisor.
     #[cfg(test)]
     pub(crate) fn host(&self) -> &HostThread<'_> {

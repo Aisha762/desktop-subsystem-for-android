@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub const KINDS: usize = 3;
 /// How many calls, by their numbers, a thread counts one by one. Those of any other number are
 /// among its calls only.
-pub const NUMBERS: usize = 86;
+pub const NUMBERS: usize = 85;
 /// The answers of a kind are also counted by how long the kernel worked for each: under one
 /// microsecond, under two, under four and so on, and in the last all that took longer.
 pub const LENGTHS: usize = 16;
@@ -189,8 +189,13 @@ pub enum Work {
     LeftStopped,
     LeftWithoutPiece,
     LeftNoCall,
+    /// How often its code had to ask the kernel for the time, how often it was then told how the
+    /// processor's counter goes with the host's, and how often that could not be told.
+    ClockAsked,
+    ClockTold,
+    ClockUnsure,
 }
-const WORKS: usize = 78;
+const WORKS: usize = 81;
 
 /// What had a thread apply the kernel's changes to the address space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

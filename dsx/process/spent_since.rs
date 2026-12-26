@@ -705,6 +705,16 @@ impl std::fmt::Display for Told<'_> {
                 count(Work::LeftNoCall)
             )?;
         }
+        if count(Work::ClockAsked) + count(Work::ClockTold) + count(Work::ClockUnsure) != 0 {
+            write!(
+                to,
+                ", asked the kernel for the time {} times, as the counter was not told yet or could \
+                 not be: told {}, not told {}",
+                count(Work::ClockAsked),
+                count(Work::ClockTold),
+                count(Work::ClockUnsure)
+            )?;
+        }
         if count(Work::NamedIdle) + count(Work::LetGo) != 0 {
             let (named, let_go) = (count(Work::NamedIdle), count(Work::LetGo));
             write!(to, ", named {named} pieces idle and let go of {let_go}")?;
@@ -867,6 +877,8 @@ mod tests {
         channel.did(Work::PieceBehind, 3);
         channel.did(Work::PieceFirstNear, 1);
         channel.did(Work::LeftStopped, 1);
+        channel.did(Work::ClockAsked, 7);
+        channel.did(Work::ClockUnsure, 1);
         let passes = Passes {
             times: 1,
             changes: 6,
@@ -906,6 +918,11 @@ mod tests {
             "{second}"
         );
         assert!(!second.contains("for a call"), "{second}");
+        assert!(
+            second.contains(", asked the kernel for the time 7 times, as")
+                && second.contains(" not be: told 0, not told 1;"),
+            "{second}"
+        );
         assert!(!second.contains("runs of 100 ms"), "{second}");
         assert!(!second.contains("views made"), "{second}");
         assert!(second.contains(", 1 waited "), "{second}");

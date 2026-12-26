@@ -275,6 +275,10 @@ pub fn ran(_channel: &Channel, _thread: &Thread<'_>, _from: Option<Instant>) {
         _channel.did(Work::Runs, 1);
         _channel.did(Work::Ran, took.as_nanos() as u64);
         _channel.did(Work::LeftForHost, _thread.left_for_host());
+        let [asked, told, unsure] = _thread.clock_asked();
+        _channel.did(Work::ClockAsked, asked);
+        _channel.did(Work::ClockTold, told);
+        _channel.did(Work::ClockUnsure, unsure);
     }
 }
 

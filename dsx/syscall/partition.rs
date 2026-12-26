@@ -943,6 +943,7 @@ impl<H: Hypervisor> Compartment<H> {
             affinity: PhantomData,
             #[cfg(feature = "counts")]
             left_for_host: std::cell::Cell::default(),
+            clock_asked: std::cell::Cell::default(),
         })
     }
 
@@ -1031,6 +1032,8 @@ pub struct Thread<'a, H: Hypervisor> {
     affinity: PhantomData<H::Affinity>,
     #[cfg(feature = "counts")]
     left_for_host: std::cell::Cell<u64>,
+    /// What [`Thread::clock_asked`] says.
+    clock_asked: std::cell::Cell<[u64; 3]>,
 }
 
 impl<H: Hypervisor> Thread<'_, H> {
@@ -1039,6 +1042,21 @@ impl<H: Hypervisor> Thread<'_, H> {
     #[cfg(feature = "counts")]
     pub fn left_for_host(&self) -> u64 {
         self.left_for_host.take()
+    }
+
+    /// How often since this was asked before the code had to ask its kernel for the time, how often
+    /// it was then told how the processor's counter goes with the host's, and how often that could not be
+    /// told.
+    #[cfg(feature = "counts")]
+    pub fn clock_asked(&self) -> [u64; 3] {
+        self.clock_asked.take()
+    }
+
+    /// Counts one more of what [`Thread::clock_asked`] says.
+    fn asks_clock(&self, which: usize) {
+        let mut asked = self.clock_asked.get();
+        asked[which] += 1;
+        self.clock_asked.set(asked);
     }
 
     pub fn place(&self) -> usize {
@@ -1107,7 +1125,9 @@ impl<H: Hypervisor> Thread<'_, H> {
             // processors for 0.3 to 4 ms, and most programs that begin and end never look.
             let wanted = partition.clock_wanted.load(Ordering::Relaxed) == now;
             if wanted || partition.clock_made != now {
-                if !partition.hypervisor.set_clock(held.index, clock)? {
+                let told = partition.hypervisor.set_clock(held.index, clock)?;
+                self.asks_clock(if told { 1 } else { 2 });
+                if !told {
                     partition.clock_fails();
                 }
                 processor.clock.store(done, Ordering::Relaxed);
@@ -1121,6 +1141,7 @@ impl<H: Hypervisor> Thread<'_, H> {
     /// ([`Hypervisor::set_clock`]).
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn wants_clock(&self) {
+        self.asks_clock(0);
         if let Some(partition) = &*self.compartment.partition() {
             partition.misses_clock(true);
         }
@@ -1132,6 +1153,7 @@ impl<H: Hypervisor> Thread<'_, H> {
     /// first has cost about as much as the second does.
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
     pub fn misses_clock(&self) {
+        self.asks_clock(0);
         if let Some(partition) = &*self.compartment.partition() {
             partition.misses_clock(false);
         }

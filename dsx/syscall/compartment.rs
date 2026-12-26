@@ -1299,6 +1299,14 @@ impl Thread<'_> {
         self.host.left_for_host()
     }
 
+    /// How often since this was asked before the code had to ask its kernel for the time, how often
+    /// it was then told how the processor's counter goes with the host's, and how often that could not be
+    /// told.
+    #[cfg(feature = "counts")]
+    pub fn clock_asked(&self) -> [u64; 3] {
+        self.host.clock_asked()
+    }
+
     /// The values of `registers`, in their order.
     pub fn get(&self, registers: &[Reg]) -> Result<Vec<u64>, Error> {
         let mut values = self.host.get(registers)?;
