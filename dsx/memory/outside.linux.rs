@@ -44,6 +44,10 @@ const fn request(number: u64, len: usize) -> u64 {
 
 const START: u64 = request(0x3f, size_of::<[u64; 3]>());
 const REGISTER: u64 = request(0x00, size_of::<[u64; 4]>());
+const FORGET: u64 = {
+    const READ: u64 = 2;
+    READ << 30 | (size_of::<[u64; 2]>() as u64) << 16 | 0xaa << 8 | 0x01
+};
 const COPY: u64 = request(0x03, size_of::<[u64; 5]>());
 const ZEROS: u64 = request(0x04, size_of::<[u64; 4]>());
 const MOVE: u64 = request(0x05, size_of::<[u64; 5]>());
@@ -113,14 +117,24 @@ impl Outside {
     }
 
     /// Looks after the pages from `at`, which are private memory with nothing behind it. It holds until
-    /// something else is mapped there, or the pages are moved: where they are then, nobody looks after
-    /// them until this is called for that place.
+    /// something else is mapped there.
+    ///
+    /// Pages that are looked after must not be moved within the process: [`Outside::forget`] them first.
+    /// The host does not look after them where they come to. When it makes them one mapping there with
+    /// what lies beside them, as it does with pages that come back to where they were first, it does not
+    /// look after any of that mapping from then on, and says so to nobody.
     pub fn look_after(&self, at: u64, len: u64) -> Result<()> {
         let how = match self.protects {
             true => MISSING | PROTECTED,
             false => MISSING,
         };
         tell(&self.memory, REGISTER, &mut [at, len, how, 0])
+    }
+
+    /// Nobody looks after the pages from `at` any more: they are private memory as any other, and those that
+    /// could not be written can.
+    pub fn forget(&self, at: u64, len: u64) -> Result<()> {
+        tell(&self.memory, FORGET, &mut [at, len])
     }
 
     /// Puts pages of zeros at `at`, where none are. They take no memory until they are written, which

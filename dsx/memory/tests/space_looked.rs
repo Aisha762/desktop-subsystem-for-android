@@ -709,6 +709,68 @@ fn nfr1_a_page_that_nobody_touched_is_zeros_after_a_fork() {
     assert!(g.write(first, [2; 8]));
 }
 
+/// A page that comes back to the place it was first at leaves everything beside it as it was: nothing is
+/// there where the kernel has nothing, and other pages still come there.
+#[test]
+fn nfr1_a_page_that_comes_back_to_its_place_leaves_the_others_looked_after() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    let (first, second) = (g.page(3), g.page(40));
+    let unmap = |guest| Change::Unmap { guest, pages: 1 };
+    let shares = |g: &Guest| Change::ReadOnly {
+        guest: g.page(0),
+        pages: GUEST / PAGE,
+    };
+    let copy = |at: u64, from: u64| Change::Copy {
+        at: at * PAGE,
+        from: from * PAGE,
+    };
+    g.asks(&[own(first, 1, 2 * PAGE, BOTH)]);
+    assert!(g.write(first, [7; 8]));
+    // The first write after a fork has one with its bytes come to the page's place.
+    g.asks(&[shares(&g)]);
+    g.asks(&[copy(20, 2), unmap(first), own(first, 1, 20 * PAGE, BOTH)]);
+    // It goes to the program, which forks, and something else comes there: it is back on its place.
+    g.asks(&[own(second, 1, 2 * PAGE, BOTH)]);
+    g.asks(&[shares(&g)]);
+    g.asks(&[own(second, 1, 2 * PAGE, BOTH)]);
+    assert!(g.write(second, [8; 8]));
+    g.asks(&[own(second, 1, 5 * PAGE, BOTH)]);
+    let room = g.space.room();
+    assert_eq!(g.read(room.shelf(2 * PAGE)), Some([8; 8]));
+    for other in [1, 3, 25] {
+        assert_eq!(g.read(room.shelf(other * PAGE)), None, "place {other}");
+    }
+    assert_eq!(g.read(second), Some([0; 8]));
+    // Others come to their places as before.
+    g.asks(&[own(g.page(6), 1, 6 * PAGE, BOTH)]);
+    assert!(g.write(g.page(6), [9; 8]));
+    g.asks(&[shares(&g)]);
+    let at = g.page(6);
+    g.asks(&[copy(21, 6), unmap(at), own(at, 1, 21 * PAGE, BOTH)]);
+    assert_eq!(g.read(room.shelf(6 * PAGE)), Some([9; 8]));
+
+    // The same among the guest's own addresses.
+    let (here, there) = (g.page(50), g.page(70));
+    g.asks(&[own(here, 1, 30 * PAGE, BOTH)]);
+    assert!(g.write(here, [6; 8]));
+    for to in [there, here, there, here] {
+        let from = if to == here { there } else { here };
+        g.asks(&[unmap(from)]);
+        g.asks(&[own(to, 1, 30 * PAGE, BOTH)]);
+        g.asks(&[shares(&g)]);
+        g.asks(&[own(to, 1, 30 * PAGE, BOTH)]);
+        assert_eq!(g.read(to), Some([6; 8]));
+        for beside in [here - PAGE, here + PAGE, there - PAGE, there + PAGE] {
+            assert_eq!(g.read(beside), None, "{beside:#x}");
+        }
+    }
+    g.asks(&[own(here + PAGE, 1, 31 * PAGE, BOTH)]);
+    assert_eq!(g.read(here + PAGE), Some([0; 8]));
+}
+
 /// The kernel's process looks for a page on its place first, at any time: while the places are made ready
 /// for another page, it finds nothing there and leaves nothing, whether the program's code runs or not.
 #[test]

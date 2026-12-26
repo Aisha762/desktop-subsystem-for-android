@@ -214,6 +214,28 @@ impl Looked {
         Ok(())
     }
 
+    /// The pages from `at`, which move next, are not looked after any more ([`Outside::forget`]). Those that
+    /// the guest reaches may not be touched meanwhile: with `closed` their process has made the call that says
+    /// so when this looks at them.
+    fn forget(&mut self, at: u64, len: u64, closed: bool) -> Result<()> {
+        if self.pages.first_in(at, at + len).is_none() {
+            return Ok(());
+        }
+        if closed {
+            self.settle()?;
+        }
+        let mut next = at;
+        while let Some((start, part, how)) = self.part(at, len, next) {
+            next = start + part;
+            if let (Some(_), Some(outside)) = (how, &self.outside) {
+                (outside.forget(start, part))
+                    .map_err(|error| failed(error, "Forget", start, part))?;
+            }
+        }
+        self.pages.cut(at, len / PAGE);
+        Ok(())
+    }
+
     /// Nothing is due any more for the pages from `at`, which something else is done to next.
     fn settle_for(&mut self, at: u64, len: u64) -> Result<()> {
         self.empty_for(at, len)?;
@@ -553,9 +575,10 @@ impl Calls for Looked {
         let mut next = address;
         while let Some((start, part, how)) = self.part(address, len, next) {
             next = start + part;
-            // Where pages are looked after, a thread faults once one has left.
-            if how.is_none() {
-                self.inner.protect(start, part, NO_ACCESS)?;
+            self.inner.protect(start, part, NO_ACCESS)?;
+            if let Some(how) = how {
+                let closed = matches!(how, How::Closed | How::Zeros | How::Aside { closed: true });
+                self.mark(start, part, How::Aside { closed });
             }
         }
         Ok(())
@@ -564,20 +587,10 @@ impl Calls for Looked {
     fn move_pages(&mut self, from: u64, len: u64, to: u64) -> Result<()> {
         self.settle_for(from, len)?;
         self.settle_for(to, len)?;
+        // What pages leave and where they come to are not looked after.
+        self.forget(from, len, true)?;
         self.pages.cut(to, len / PAGE);
-        self.inner.move_pages(from, len, to)?;
-        // What the pages leave is looked after still. Where they come to is not.
-        let mut next = from;
-        while let Some((start, part, how)) = self.part(from, len, next) {
-            next = start + part;
-            if matches!(how, Some(How::Aside { .. })) {
-                self.inner.protect(start, part, Access::READ_WRITE)?;
-            }
-            if how.is_some() {
-                self.mark(start, part, How::Missing);
-            }
-        }
-        Ok(())
+        self.inner.move_pages(from, len, to)
     }
 
     fn empty(&mut self, address: u64, len: u64) -> Result<()> {
@@ -772,17 +785,9 @@ impl Calls for Looked {
 
     fn protect_to_move(&mut self, address: u64, len: u64, access: Access) -> Result<()> {
         self.settle_for(address, len)?;
-        let mut next = address;
-        while let Some((start, part, how)) = self.part(address, len, next) {
-            next = start + part;
-            // What is changed from here is the right at the place, and not the page's.
-            self.inner.protect(start, part, access)?;
-            if let Some(how) = how {
-                let closed = matches!(how, How::Closed | How::Zeros | How::Aside { closed: true });
-                self.mark(start, part, How::Aside { closed });
-            }
-        }
-        Ok(())
+        // The guest has none of these addresses, so it makes no difference to it when.
+        self.forget(address, len, false)?;
+        self.inner.protect(address, len, access)
     }
 
     fn leave_alone(&mut self, at: u64, len: u64) -> Result<()> {
