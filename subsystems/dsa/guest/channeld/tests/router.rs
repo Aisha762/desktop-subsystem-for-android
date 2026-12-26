@@ -1785,6 +1785,11 @@ fn fr62_the_host_hears_that_the_radio_hal_is_gone_and_a_new_host_that_it_is_ther
     apart_from_boot(&host);
     router.host_connected();
     assert_eq!(apart_from_boot(&host), vec![cellular_listening(true)]);
+    // The HAL hears that what the host before had not answered has no answer.
+    assert_eq!(
+        radio.frames(),
+        vec![frame(Body::HostCellular(HostCellular::default()))]
+    );
 
     radio.die();
     router.from_host(&from_the_modem()[1]);

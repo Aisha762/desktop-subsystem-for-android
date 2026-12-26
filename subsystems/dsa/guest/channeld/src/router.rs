@@ -93,8 +93,8 @@ use dsa_protocol::control::envelope::Body;
 use dsa_protocol::control::{
     AdbKeyInPlace, AddonImage, AddonImagePart, AddonImageRead, ArmTranslationState, BluetoothUse,
     CellularListening, Envelope, FileSharing, GappsState, GoogleDeviceId, GraphicsWaits, GuestBoot,
-    GuestMemory, HostCertificates, LocationRequest, PowerHintKind, RootElevationConfig,
-    TaskRemoved,
+    GuestMemory, HostCellular, HostCertificates, LocationRequest, PowerHintKind,
+    RootElevationConfig, TaskRemoved,
 };
 
 use crate::arm_translation::ArmTranslation;
@@ -328,6 +328,13 @@ struct State {
     /// The process of the radio HAL, while it says it listens to the host's modem. What the host
     /// says of the modem and the messages that arrive go to it alone.
     radio: Option<Peer>,
+}
+
+/// The word to the radio HAL that the host it spoke to is gone, and another one is there.
+fn host_cellular_gone() -> Vec<u8> {
+    dsa_protocol::encode(&Envelope {
+        body: Some(Body::HostCellular(HostCellular::default())),
+    })
 }
 
 /// The word that the guest's radio HAL listens, or does no longer, as the host is told it.
@@ -1369,6 +1376,9 @@ impl Router {
             let _ = self.to_host.send(state.bluetooth_used());
         }
         if state.radio.is_some() {
+            // The host before this one is gone, and with it what it had not answered: the HAL hears
+            // so by a word about the modem that says nothing, which no host sends.
+            state.deliver_cellular(&host_cellular_gone());
             let _ = self.to_host.send(cellular_listening(true));
         }
         for frame in state.apps.values() {
