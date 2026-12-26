@@ -48,7 +48,7 @@ mod moves;
 
 use self::moves::{Claim, Moves};
 use crate::ahead::{Ahead, Counts, Mode};
-use crate::cold;
+use crate::cold::{self, Known};
 use crate::ending::{self, Unexpected, Work};
 use crate::kernel::wait_of;
 use crate::named::{Named, Program};
@@ -525,6 +525,12 @@ pub trait Process: Send + Sync + 'static {
     /// Says how many pieces the host was asked for.
     fn rest_pieces(&self) -> usize {
         0
+    }
+
+    /// How much the process has worked, as the host counts it: the same number twice says that it did not run
+    /// between. `None` when the host does not say.
+    fn worked(&self) -> Option<u64> {
+        None
     }
 
     /// Has the host put away up to `most` bytes of the memory that the process alone has, as its pages of
@@ -1448,6 +1454,8 @@ struct Cold {
     next: u64,
     /// It was said that the host has no such thing.
     said: bool,
+    /// How much the process of each space had worked at the rest before, in a guest that says no states.
+    worked: BTreeMap<u64, u64>,
 }
 
 /// How far [`Guests::rest`] is.
@@ -1746,6 +1754,8 @@ pub struct Guests<H: Host = ThisHost> {
     letting_go: Mutex<Round>,
     /// The spaces whose process was told so and is not through yet.
     not_through: Mutex<BTreeSet<u64>>,
+    /// The kernel told of a process's state once: this guest has somebody who knows them.
+    says_states: AtomicBool,
     /// How many apps the user opened.
     opened: AtomicU64,
     /// What [`Guests::put_away`] knows of the times before.
@@ -1831,6 +1841,7 @@ impl<H: Host> Guests<H> {
             asking: Mutex::default(),
             letting_go: Mutex::default(),
             not_through: Mutex::default(),
+            says_states: AtomicBool::new(false),
             opened: AtomicU64::new(0),
             cold: Mutex::default(),
             not_found: AtomicU64::new(0),
@@ -2227,6 +2238,17 @@ impl<H: Host> Guests<H> {
                 .map(|(&number, space)| (number, space.clone()))
                 .collect()
         };
+        let says = self.says_states.load(Ordering::Relaxed);
+        let mut still = BTreeSet::new();
+        if !says {
+            let guest = |space: &Mutex<Space<H>>| locked(space).guest.clone();
+            let worked: BTreeMap<u64, u64> = (spaces.iter())
+                .filter_map(|(number, space)| Some((*number, guest(space)?.worked()?)))
+                .collect();
+            let ran = |number: &u64, now: &u64| cold.worked.get(number) != Some(now);
+            still.extend((worked.iter()).filter_map(|(at, now)| (!ran(at, now)).then_some(*at)));
+            cold.worked = worked;
+        }
         let first = spaces.partition_point(|&(number, _)| number < cold.next);
         spaces.rotate_left(first);
         let (mut gone, mut processes) = (0, 0);
@@ -2238,7 +2260,11 @@ impl<H: Host> Guests<H> {
             let sounds = dsx_hal::audio::plays();
             let guest = {
                 let space = locked(&space);
-                (space.guest.clone()).filter(|_| cold::may_go(space.state, sounds))
+                let known = match says {
+                    true => Known::Said(space.state),
+                    false => Known::Ran(!still.contains(&number)),
+                };
+                (space.guest.clone()).filter(|_| cold::may_go(known, sounds))
             };
             let Some(guest) = guest else {
                 continue;
@@ -5974,6 +6000,7 @@ impl<H: Host> Spaces for Guests<H> {
     }
 
     fn state(&self, space: u64, state: State) {
+        self.says_states.store(true, Ordering::Relaxed);
         let Some(space) = self.space(space) else {
             return;
         };
@@ -6091,6 +6118,10 @@ mod tests {
     }
 
     impl Process for NoProcess {
+        fn worked(&self) -> Option<u64> {
+            Some(self.ran.load(Ordering::Relaxed))
+        }
+
         fn put_away(&self, most: u64) -> std::io::Result<u64> {
             let own = self.own.load(Ordering::Relaxed);
             self.own.fetch_sub(own.min(most), Ordering::Relaxed);
@@ -6537,6 +6568,31 @@ mod tests {
         assert_eq!(left(), [20, 0, 8, 20]);
         guests.put_away(0);
         assert_eq!(left(), [20, 0, 0, 0]);
+    }
+
+    /// A guest whose programs are all alike, as a Linux distribution's are.
+    #[test]
+    fn nfr1_where_nobody_says_states_what_did_not_run_between_two_rests_is_put_away() {
+        const MIB: u64 = 1 << 20;
+        let guests = Guests::with_host(NoHost);
+        guests.begin(&Arc::new(Pool::create(4 * VIEW).unwrap()));
+        let [works, sleeps] = [(); 2].map(|()| {
+            let process = Arc::new(NoProcess {
+                own: AtomicU64::new(8 * MIB),
+                ..NoProcess::default()
+            });
+            let space = guests.space(guests.open(0, 1).unwrap()).unwrap();
+            locked(&space).guest = Some(process.clone());
+            process
+        });
+        let left = || [&works, &sleeps].map(|it| it.own.load(Ordering::Relaxed) / MIB);
+        guests.put_away(0);
+        assert_eq!(left(), [8, 8], "nothing is known of the time before");
+        works.ran.fetch_add(1, Ordering::Relaxed);
+        guests.put_away(0);
+        assert_eq!(left(), [8, 0]);
+        guests.put_away(0);
+        assert_eq!(left(), [0, 0], "it did not run since");
     }
 
     /// What the processes read between two words of the host is not to stay because the round for the

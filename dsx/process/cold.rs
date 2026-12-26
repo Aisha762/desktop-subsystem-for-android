@@ -16,13 +16,24 @@ const AT_ONCE: u64 = 32 << 20;
 const IN_A_DAY: u64 = 512 << 20;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether the memory of a process that is `state` to the user may go. While the guest `sounds`, that of
-/// no app does, whichever of them is heard.
-pub(crate) fn may_go(state: State, sounds: bool) -> bool {
-    match state {
-        State::Front => false,
-        State::Unseen => true,
-        State::Background | State::Cached => !sounds,
+/// What is known of a process as the guest comes to rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// The guest's own manager of its programs says what it is to the user.
+    Said(State),
+    /// Nobody says it in this guest, whose programs are all alike: whether it ran since the rest before
+    /// this one. Such a guest comes to rest when no window of it is open and no terminal.
+    Ran(bool),
+}
+
+/// Whether the memory of such a process may go. While the guest `sounds`, that of no app does, whichever of
+/// them is heard, and in a guest that does not tell them apart that of no process.
+pub(crate) fn may_go(known: Known, sounds: bool) -> bool {
+    match known {
+        Known::Said(State::Front) => false,
+        Known::Said(State::Unseen) => true,
+        Known::Said(State::Background | State::Cached) => !sounds,
+        Known::Ran(ran) => !ran && !sounds,
     }
 }
 
@@ -55,10 +66,12 @@ mod tests {
     #[test]
     fn nfr1_what_the_user_sees_or_hears_keeps_its_memory() {
         for sounds in [false, true] {
-            assert!(!may_go(State::Front, sounds));
-            assert!(may_go(State::Unseen, sounds));
-            assert_eq!(may_go(State::Background, sounds), !sounds);
-            assert_eq!(may_go(State::Cached, sounds), !sounds);
+            assert!(!may_go(Known::Said(State::Front), sounds));
+            assert!(may_go(Known::Said(State::Unseen), sounds));
+            assert_eq!(may_go(Known::Said(State::Background), sounds), !sounds);
+            assert_eq!(may_go(Known::Said(State::Cached), sounds), !sounds);
+            assert!(!may_go(Known::Ran(true), sounds));
+            assert_eq!(may_go(Known::Ran(false), sounds), !sounds);
         }
     }
 

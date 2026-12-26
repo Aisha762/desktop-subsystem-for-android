@@ -45,6 +45,13 @@ static int __init at_hand_are(char *names)
 }
 __setup("hosted_at_hand=", at_hand_are);
 
+#ifdef CONFIG_HOSTED_TEST_PROCESS_STATES
+void __init hosted_state_test_at_hand(const char *names)
+{
+	strscpy(at_hand, names ?: "", sizeof(at_hand));
+}
+#endif
+
 /* Whether the command line names the file that `mm` runs. */
 static bool is_at_hand(struct mm_struct *mm)
 {

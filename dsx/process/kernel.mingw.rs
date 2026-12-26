@@ -1016,6 +1016,10 @@ impl crate::guests::Process for Guest {
         pieces.len()
     }
 
+    fn worked(&self) -> Option<u64> {
+        self.peer.worked()
+    }
+
     fn put_away(&self, most: u64) -> Result<u64> {
         let worked = self.peer.worked();
         let mut away = self.away.lock().unwrap_or_else(|held| held.into_inner());

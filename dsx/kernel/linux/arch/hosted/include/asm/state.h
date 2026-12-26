@@ -20,6 +20,8 @@ static inline bool hosted_in_front(unsigned long state)
 void hosted_state_tell(struct task_struct *task, struct mm_struct *mm);
 void hosted_state_awaited(struct mm_struct *mm);
 void hosted_state_answered(struct mm_struct *mm);
+/* For a test: `names` in place of those that the command line gives, or none. */
+void hosted_state_test_at_hand(const char *names);
 #else
 static inline void hosted_state_tell(struct task_struct *task, struct mm_struct *mm)
 {
