@@ -37,6 +37,10 @@ const WORDS_AT: u64 = 8;
 /// Behind them and one word of the kernel's own is what the kernel's code sets before it leaves only
 /// because the processor does not say how its counter goes with the host's.
 const CLOCK_AT: u64 = WORDS_AT + (LEFT_WORDS as u64 + 1) * 8;
+/// Behind that and two words of 32 bits is where a build that counts writes when the program's own code last
+/// went on, and behind it when the thread last left its compartment.
+#[cfg(feature = "settle-dump")]
+const RESUMED_AT: u64 = CLOCK_AT + 16;
 
 /// The process's compartment, with a place for the kernel's memory where `kernel` says that it is
 /// ([`crate::Start::kernel`]) and the processor has the addresses.
@@ -197,6 +201,31 @@ impl Inside {
     pub(super) fn runs(&self, process: &Process, thread: &mut Thread) {
         if self.door.is_some() {
             thread.hears_touches(process.hears_touches());
+        }
+    }
+
+    /// Says to the kernel when the thread goes on in its program, if it does, or with `left` that it just
+    /// left its compartment, in a build that counts.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(super) fn stamps(&self, _process: &Process, _left: bool) {
+        #[cfg(all(feature = "settle-dump", target_arch = "x86_64"))]
+        if let Some((base, state)) = self.door {
+            let at = state - base;
+            let _memory = _process.still();
+            if !_process.pool.has_given(at) {
+                return;
+            }
+            // SAFETY: the words are the kernel's for this thread, in one piece with the one that says where
+            // it is, which this process has while the lock is held. The counter can always be read.
+            unsafe {
+                let word = |at| _process.pool.address(at);
+                // In the kernel's code the program does not go on yet.
+                let own = (*word(at).cast::<AtomicU32>()).load(Ordering::Acquire) == door::USER;
+                let to = word(at + RESUMED_AT + if _left { 8 } else { 0 }).cast::<AtomicU64>();
+                if _left || own {
+                    (*to).store(core::arch::x86_64::_rdtsc(), Ordering::Release);
+                }
+            }
         }
     }
 
@@ -418,4 +447,4 @@ impl Inside {
     }
 }
 
-const _: () = assert!(CLOCK_AT + 8 <= door::TOGETHER);
+const _: () = assert!(CLOCK_AT + 32 <= door::TOGETHER);

@@ -1304,7 +1304,9 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
             next = match next {
                 Next::RunsOn => {
                     inside.runs(process, thread);
+                    inside.stamps(process, false);
                     let exit = thread.run()?;
+                    inside.stamps(process, true);
                     // It stands in its program's code, with nothing of the kernel's.
                     if matches!(exit, Exit::Stopped) && process.leaving.asked() {
                         process.leaving.is_out(&place.within);

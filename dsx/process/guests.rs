@@ -2200,6 +2200,8 @@ impl<H: Host> Guests<H> {
     fn ask_held(&self) -> InMemory {
         let spaces: Vec<Arc<Mutex<Space<H>>>> = self.held().spaces.values().cloned().collect();
         let mut once = BTreeMap::<(u32, u64), u16>::new();
+        #[cfg(feature = "settle-dump")]
+        let mut uses = crate::spent_since::Uses::default();
         let pieces: BTreeSet<u64> = (self.memory.get().into_iter())
             .flat_map(|memory| H::pieces(memory))
             .collect();
@@ -2214,6 +2216,13 @@ impl<H: Host> Guests<H> {
             let ours: BTreeMap<u32, u32> = (locked(&space).files.iter())
                 .map(|(&(ours, _), &theirs)| (theirs, ours))
                 .collect();
+            #[cfg(feature = "settle-dump")]
+            uses.process(
+                guest.given().len(),
+                (held.iter())
+                    .filter(|one| one.file == file::POOL)
+                    .map(|one| (one.at, one.pages)),
+            );
             for one in held {
                 let file = match one.file {
                     // Only pieces there are: a process says what it likes. Those behind the pool are
@@ -2229,6 +2238,8 @@ impl<H: Host> Guests<H> {
                 }
             }
         }
+        #[cfg(feature = "settle-dump")]
+        eprintln!("{}", uses.said());
         let own = self.memory.get().map(|memory| H::held(memory));
         for one in own.into_iter().flatten() {
             *once.entry((one.file, one.at)).or_default() |= one.pages;
