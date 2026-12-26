@@ -660,6 +660,16 @@ impl Process {
         self.apply_as_it_is(began)
     }
 
+    /// Has the compartment take up what came of the kernel's memory for its code, for which the lock of
+    /// `space` is held: the thread that asked for it touches it next.
+    fn take_up(&self, space: &mut AddressSpace) {
+        let came = space.came();
+        if !came.is_empty() && self.compartment.has_place_for_kernel() {
+            // SAFETY: the lock is held, and the process was given the pieces just now.
+            unsafe { inside::host::take_up(&self.compartment, &self.pool, &came) };
+        }
+    }
+
     /// Applies the changes the kernel queued, whether the process's code is to run or not. A
     /// compartment that rests goes on resting: the changes hold for it when it is made again.
     /// `began` is when it was asked for, in a build that says where the time goes.
@@ -679,6 +689,7 @@ impl Process {
             });
             space.tell_idle(changes);
             applied?;
+            self.take_up(space);
             return Ok(Passed::default());
         }
         let locked = clock();
@@ -708,6 +719,9 @@ impl Process {
                 began.elapsed(),
                 locked.map(|at| at - began)
             );
+        }
+        if applied.is_ok() {
+            self.take_up(space);
         }
         let passed = self.applying().applied(began, locked, count, timed);
         applied?;

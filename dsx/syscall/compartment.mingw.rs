@@ -1184,6 +1184,54 @@ mod tests {
             .unwrap();
     }
 
+    /// A page of the kernel's that nobody used has no memory, and to take it up would give it some.
+    #[test]
+    fn x_nfr4_the_pages_of_a_piece_that_are_named_are_taken_up_and_no_other_comes_to_be() {
+        const VIEW: u64 = dsx_memory::VIEW;
+        const PAGE: u64 = dsx_memory::PAGE;
+        let Some(_turn) = hypervisor() else {
+            return;
+        };
+        let (kernel, _pieces) = kernel_with(&[0xF4]);
+        let compartment = crate::Compartment::resting_with(kernel).unwrap();
+        let Some(compartment) = compartment else {
+            eprintln!("skipped: this processor has too few addresses");
+            return;
+        };
+        let _awake = compartment.awake().unwrap();
+        let maker = dsx_memory::Pool::create(4 * VIEW).unwrap();
+        let theirs = dsx_memory::Pool::open(maker.len()).unwrap();
+        maker.commit(2 * VIEW, 2 * VIEW).unwrap();
+        for piece in [2 * VIEW, 3 * VIEW] {
+            for page in [0, 1, 5] {
+                maker.write(piece + page * PAGE, b"used").unwrap();
+            }
+            let (handle, _) = maker.piece(piece).unwrap();
+            let mut own = std::ptr::null_mut();
+            // SAFETY: the handle is the maker's, and the new one is given to the other.
+            unsafe {
+                let me = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                let same = windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
+                let from = handle as windows_sys::Win32::Foundation::HANDLE;
+                let made = windows_sys::Win32::Foundation::DuplicateHandle(
+                    me, from, me, &mut own, 0, 0, same,
+                );
+                assert_ne!(made, 0);
+                theirs.give(piece, own as usize).unwrap();
+            }
+        }
+        const THERE: u16 = 0b10_0011;
+        assert_eq!(maker.piece_held(2 * VIEW), THERE);
+        assert_eq!(theirs.piece_held(2 * VIEW), 0);
+        // SAFETY: the pool outlives the compartment's use of it, which ends with this test.
+        unsafe { compartment.attach_kernel(2 * VIEW, theirs.address(2 * VIEW), VIEW as usize) }
+            .unwrap();
+        compartment.take_up_kernel(&[(2 * VIEW, THERE), (3 * VIEW, THERE)]);
+        assert_eq!(theirs.piece_held(2 * VIEW), THERE);
+        assert_eq!(theirs.piece_held(3 * VIEW), 0, "it is not attached");
+        compartment.detach_kernel(2 * VIEW, VIEW as usize).unwrap();
+    }
+
     #[test]
     fn x_fr2_the_kernels_code_reaches_its_memory_at_its_own_addresses_once_attached() {
         // mov rax, [rbx]; inc rax; mov [rbx], rax; hlt

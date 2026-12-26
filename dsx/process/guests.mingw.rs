@@ -102,6 +102,10 @@ impl Host for ThisHost {
     /// On x86-64 and on ARM64 (`HOSTED_INSIDE` in the kernel's Kconfig).
     const RUNS_KERNEL: bool = true;
 
+    fn piece_there(pool: &Pool, piece: u64) -> u16 {
+        pool.piece_held(piece)
+    }
+
     fn kernel_inside(&self, place: &KernelPlace) -> bool {
         let inside = self.kernel.memory(place);
         if inside {

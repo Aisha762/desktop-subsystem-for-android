@@ -301,6 +301,16 @@ impl Compartment {
         unsafe { kernel.attach_around(&self.host, from, base) }
     }
 
+    /// Has the hypervisor take up the pages of the kernel's memory that `pieces` name, before its code
+    /// touches them: each piece by its first byte, with a bit for each page of it that is in memory, the
+    /// first in the lowest. The first touch of a page costs about as much as taking up a whole piece. One
+    /// that is not in memory must not be named, as it would come to be. A failure changes nothing.
+    pub fn take_up_kernel(&self, pieces: &[(u64, u16)]) {
+        if let Some(kernel) = &self.kernel {
+            kernel.take_up(&self.host, pieces);
+        }
+    }
+
     /// Whether the compartment has a place for the kernel's memory
     /// ([`Compartment::resting_with`]).
     pub fn has_place_for_kernel(&self) -> bool {

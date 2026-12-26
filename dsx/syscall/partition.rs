@@ -715,6 +715,16 @@ impl<H: Hypervisor> Compartment<H> {
         given.clear();
     }
 
+    /// Has the hypervisor take up the pages in `ranges` of the compartment, each where it begins and how
+    /// long it is, for the code to write, where it can. All of them are attached and in memory: one that
+    /// is not would come to be by this. As for [`Compartment::take_up`], a failure changes nothing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn take_up_now(&self, ranges: &[(u64, u64)]) {
+        if let (Some(partition), false) = (&*self.partition(), ranges.is_empty()) {
+            partition.hypervisor.populate(ranges, true);
+        }
+    }
+
     /// Leaves the pages the code was given since they were last taken up for its own touches, to measure
     /// what taking them up saves.
     #[cfg(all(feature = "counts", target_arch = "x86_64"))]

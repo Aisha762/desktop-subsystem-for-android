@@ -113,6 +113,13 @@ pub trait Host: Send + Sync + 'static {
     /// As [`Spaces::runs_kernel`].
     const RUNS_KERNEL: bool = false;
 
+    /// The pages of the piece of `pool` at `piece` that are in memory now, a bit for each, the first in the
+    /// lowest: a process that is given it for the kernel's code has its compartment take those up at once,
+    /// where each would cost much more as that code first touches it. 0 on a host where nothing is gained.
+    fn piece_there(_pool: &Pool, _piece: u64) -> u16 {
+        0
+    }
+
     /// As [`Spaces::kernel_inside`]. The processes started from here on are told where it is.
     fn kernel_inside(&self, _place: &spaces::KernelPlace) -> bool {
         false
@@ -3748,6 +3755,7 @@ impl<H: Host> Space<H> {
                 at: piece,
                 handle: 0,
                 stays,
+                there: 0,
             });
         }
     }
@@ -3782,10 +3790,12 @@ impl<H: Host> Space<H> {
                 continue;
             }
             if let Some(theirs) = guest.give_beside(&self.memory, at) {
+                // Half of these are never used, so what is there of them is left for a touch.
                 queue.push(Change::Give {
                     at,
                     handle: theirs,
                     stays: true,
+                    there: 0,
                 });
                 guest.piece_named(at, queue.written());
                 guest.piece_kept(at);
@@ -3855,10 +3865,15 @@ impl<H: Host> Space<H> {
             }
             match guest.give_piece(piece, handle, made) {
                 Ok(theirs) => {
+                    let there = match stays {
+                        true => H::piece_there(&self.memory, piece),
+                        false => 0,
+                    };
                     queue.push(Change::Give {
                         at: piece,
                         handle: theirs,
                         stays,
+                        there,
                     });
                 }
                 // The process takes what it was sent as it applies the changes in the queue, and
@@ -6550,8 +6565,15 @@ mod tests {
     const TO_READ: u32 = 20;
     const TO_WRITE: u32 = 21;
 
+    /// The pages of any piece that a [`PieceHost`] says are in memory.
+    const THERE: u16 = 0b101;
+
     impl Host for PieceHost {
         type Process = Holder;
+
+        fn piece_there(_pool: &Pool, _piece: u64) -> u16 {
+            THERE
+        }
 
         /// A file is behind the memory.
         fn file_at(pool: &Pool, at: u64) -> Option<(u32, u64)> {
@@ -7274,11 +7296,13 @@ mod tests {
         assert!(guests.gives_piece(1, VIEW, &mut BTreeMap::new(), || true));
         assert_eq!(guest.given(), [0, VIEW, 3 * VIEW]);
         assert_eq!(pool.piece(2 * VIEW), None, "none was made");
-        // The one that is waited for is first.
+        // The one that is waited for is first, and what is there of it is taken up at once. The others may
+        // never be used.
         let gives = |at| Change::Give {
             at,
             handle: 1,
             stays: true,
+            there: if at == VIEW { THERE } else { 0 },
         };
         let queued = Changes::new(pool, 0, 1).take();
         assert_eq!(queued, [gives(VIEW), gives(0), gives(3 * VIEW)]);
