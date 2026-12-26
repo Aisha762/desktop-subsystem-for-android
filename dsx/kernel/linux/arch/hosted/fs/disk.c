@@ -402,24 +402,18 @@ static int disk_transfer(struct disk *disk, struct bio *bio, bool write)
 }
 
 /*
- * The keys of the disk `name`, made for it from the one the host has: one for the data and one
- * for the tweaks. NULL when the host has none for it.
+ * The keys of the disk `name`, made for it from the host's `secret`, which is forgotten: one for the data and one
+ * for the tweaks.
  */
-static struct crypto_aes_ctx *disk_cipher(const char *name)
+static struct crypto_aes_ctx *disk_cipher_of(const char *name, u8 secret[HOSTED_DISK_KEY])
 {
-	u8 secret[HOSTED_DISK_KEY], key[SHA512_DIGEST_SIZE];
 	struct crypto_aes_ctx *cipher;
-	long answer;
+	u8 key[SHA512_DIGEST_SIZE];
 	int error;
 
-	answer = hosted_host->disk_key(name, strlen(name), secret);
-	if (answer == -ENOENT)
-		return NULL;
-	if (answer)
-		return ERR_PTR(answer);
 	/* Two AES-256 keys, for this disk alone. */
-	hmac_sha512_usingrawkey(secret, sizeof(secret), name, strlen(name), key);
-	memzero_explicit(secret, sizeof(secret));
+	hmac_sha512_usingrawkey(secret, HOSTED_DISK_KEY, name, strlen(name), key);
+	memzero_explicit(secret, HOSTED_DISK_KEY);
 	cipher = kmalloc_array(2, sizeof(*cipher), GFP_KERNEL);
 	error = -ENOMEM;
 	if (cipher) {
@@ -433,6 +427,17 @@ static struct crypto_aes_ctx *disk_cipher(const char *name)
 		return ERR_PTR(error);
 	}
 	return cipher;
+}
+
+/* The same with the secret the host has for the disk. NULL when it has none. */
+static struct crypto_aes_ctx *disk_cipher(const char *name)
+{
+	u8 secret[HOSTED_DISK_KEY];
+	long answer = hosted_host->disk_key(name, strlen(name), secret);
+
+	if (answer == -ENOENT)
+		return NULL;
+	return answer ? ERR_PTR(answer) : disk_cipher_of(name, secret);
 }
 
 /* Whether every algorithm that is built in is there. */
@@ -1184,15 +1189,29 @@ static int __init disks_init(void)
 }
 device_initcall(disks_init);
 
+#ifdef CONFIG_HOSTED_TEST_AES
+#include "disk_test.h"
+#else
+static void __init disk_test_begins(void)
+{
+}
+
+static void __init disk_test(void)
+{
+}
+#endif
+
 static int __init disks_quicken(void)
 {
 	struct disk *disk;
 
+	disk_test_begins();
 	mutex_lock(&disks_lock);
 	disks_quick = true;
 	list_for_each_entry(disk, &disks, among)
 		disk_quicken(disk);
 	mutex_unlock(&disks_lock);
+	disk_test();
 	return 0;
 }
 late_initcall_sync(disks_quicken);
