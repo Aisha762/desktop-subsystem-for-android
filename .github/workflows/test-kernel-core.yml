@@ -14,6 +14,7 @@
 #   build-android (the kernel with Android's options) -> windows-binder
 #   build-arm64 (the kernel for ARM64 hosts) -> linux-arm64, windows-arm64-kernel
 #   build, build-arm64 -> against, only when a commit to time this one against is given
+#   each builds the commits it is given itself, and starts at once
 #   build-macos (the ARM64 kernel for macOS, 16 KiB blocks for its own mappings): its image is
 #   for the Mac's package and for the test on a Mac with the hypervisor, which no runner has
 #   (macos-device).
@@ -34,6 +35,11 @@ on:
         type: string
         required: false
         default: ""
+      each:
+        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
+        type: string
+        required: false
+        default: ""
   # Checks (checks.yml) runs it as one of its jobs when asked to.
   workflow_call:
     inputs:
@@ -44,6 +50,11 @@ on:
         default: false
       against:
         description: "A branch or commit to time this one against, by turns on the same Linux runners (empty: none)"
+        type: string
+        required: false
+        default: ""
+      each:
+        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
         type: string
         required: false
         default: ""
@@ -622,6 +633,105 @@ jobs:
         with:
           name: core-kernel-against-${{ matrix.name }}
           path: ${{ runner.temp }}/against/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Which of several commits a failure came with that shows only now and then: each is built with its own
+  # tests, on a runner of its own, and its first program runs many times. All of them run to the end, and
+  # how often each kind of failure came is in the job's summary.
+  each:
+    name: Run the first program many times (linux, arm64, ${{ matrix.commit }})
+    if: inputs.each != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(inputs.each) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    env:
+      DSX_KERNEL_ARCH: arm64
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_TEST_INIT: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 400M
+      KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
+      KBUILD_BUILD_USER: dsx
+      KBUILD_BUILD_HOST: ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Take the commit
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          cp .github/scripts/kernel/many-times.sh "$RUNNER_TEMP/many-times.sh"
+          git checkout -q --detach "$COMMIT"
+          git log -1 --format='%h %s'
+
+      - name: Install the build tools
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/apt-update.sh" -q
+          sudo apt-get install -y -q clang lld llvm flex bison bc libelf-dev pahole ccache erofs-utils cpio e2fsprogs dmsetup
+
+      - name: Install Rust
+        run: |
+          if ! command -v cargo > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Take the kernel's source from the cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/src
+          key: core-kernel-source-${{ hashFiles('dsx/kernel/linux/revision') }}
+
+      - name: Take the compiler's cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-each
+          restore-keys: |
+            core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-
+
+      - name: Build the kernel and what its first program uses
+        run: |
+          bash .github/scripts/kernel/core-build.sh setup
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
+          dsx/kernel/linux/build.sh config
+          bash .github/scripts/kernel/core-build.sh build
+          bash dsx/kernel/linux/tests/disk.sh "$DSX_KERNEL_OUT/test-init/init" "$DSX_KERNEL_OUT/disk.erofs" "$DSX_KERNEL_OUT/first.cpio" "$DSX_KERNEL_OUT/data.img" "$DATA_KEY"
+
+      - name: Build the programs
+        working-directory: dsx
+        run: |
+          cargo build -q --release -p dsx-process --bin dsx-process-kernel
+          cargo rustc -q --release -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+          cargo build -q -p dsx-process --example echo
+
+      - name: Run the first program many times
+        working-directory: dsx
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: bash "$RUNNER_TEMP/many-times.sh" "$DSX_KERNEL_OUT" 25 "$RUNNER_TEMP/times"
+
+      - name: Upload what the failed runs said
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-kernel-each-${{ matrix.commit }}
+          path: ${{ runner.temp }}/times/*.txt
           if-no-files-found: ignore
           retention-days: 7
 
