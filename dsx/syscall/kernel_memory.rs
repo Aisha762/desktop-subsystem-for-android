@@ -217,6 +217,8 @@ impl KernelMemory {
                 let at = SLOTS + page as u64 * H::GRAIN;
                 // SAFETY: the compartment keeps the page for longer than its host's part.
                 unsafe { host.attach(at, pages.start, pages.len(), true)? };
+                // The processor writes there what an exception broke off.
+                host.on_way_to_handler(at, H::GRAIN, true);
                 room.insert(pages)
             }
         };

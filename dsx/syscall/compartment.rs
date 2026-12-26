@@ -254,6 +254,11 @@ impl Compartment {
             }
             // Kept with the fixed pages.
             tables.show_in(pages, inside::x86_64::shown(bytes.len()));
+            // The table of the handlers and the handler, and the tables that lead there and to the slots.
+            let (at, len) = x86_64::TABLES;
+            host.on_way_to_handler(at, len, true);
+            host.on_way_to_handler(x86_64::ENTRY_PAGE, x86_64::PAGE, false);
+            host.on_way_to_handler(inside::TOP, bytes.len() as u64, true);
         }
         Ok(Compartment {
             host,

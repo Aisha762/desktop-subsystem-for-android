@@ -289,6 +289,9 @@ pub struct Compartment<H: Hypervisor> {
     /// partition and the regions, and held by whoever makes the partition stand or go: no
     /// partition stands over folded tables.
     ways: Mutex<Ways<H::Format>>,
+    /// What every processor goes to the handler of an exception by, and whether it writes there
+    /// ([`Compartment::on_way_to_handler`]).
+    on_the_way: Mutex<Vec<(u64, u64, bool)>>,
     seats: Seats<H::Saved>,
     /// How often the processors were told to forget the ways their page tables led.
     forgets: AtomicU64,
@@ -453,6 +456,7 @@ impl<H: Hypervisor> Compartment<H> {
             waking: Mutex::default(),
             regions: Mutex::default(),
             ways: Mutex::new(ways),
+            on_the_way: Mutex::default(),
             seats: Seats::default(),
             forgets: AtomicU64::new(0),
             followed: (Mutex::new(()), Condvar::new()),
@@ -515,6 +519,9 @@ impl<H: Hypervisor> Compartment<H> {
             // unfolding until the partition stands they may not: it would go on with the
             // memory the tables were in before.
             let made = Partition::new(self.trap)?;
+            // Before any thread can run on it. What is named from here on finds the partition.
+            let way = self.on_the_way();
+            self.take_up_way(&made, &way);
             let _ways = self.ways();
             *(self.partition.write()).unwrap_or_else(|held| held.into_inner()) = Some(made);
         }
@@ -765,6 +772,34 @@ impl<H: Hypervisor> Compartment<H> {
             self.populate(partition, ranges, true);
             #[cfg(feature = "counts")]
             self.took(0, from);
+        }
+    }
+
+    /// The `len` bytes from `at` of the compartment, which are attached for as long as it is there, are on the
+    /// processor's way to a handler of an exception, which writes to them where `write` says so. Every
+    /// partition has them taken up before a thread runs on it.
+    ///
+    /// Where the hypervisor takes them up only as the processor gets there, the exception is half way to
+    /// its handler meanwhile, once for each of them. The first exception of a new process is that of its first
+    /// instruction. A thread that is stopped just then goes on elsewhere, and what the hypervisor kept of
+    /// the exception came there.
+    pub fn on_way_to_handler(&self, at: u64, len: u64, write: bool) {
+        self.on_the_way().push((at, len, write));
+        if let Some(partition) = &*self.partition() {
+            self.take_up_way(partition, &[(at, len, write)]);
+        }
+    }
+
+    fn on_the_way(&self) -> MutexGuard<'_, Vec<(u64, u64, bool)>> {
+        (self.on_the_way.lock()).unwrap_or_else(|held| held.into_inner())
+    }
+
+    fn take_up_way(&self, partition: &Partition<H>, way: &[(u64, u64, bool)]) {
+        for write in [false, true] {
+            let ranges: Vec<_> = (way.iter().filter(|one| one.2 == write))
+                .map(|&(at, len, _)| (at, len))
+                .collect();
+            self.populate(partition, &ranges, write);
         }
     }
 
@@ -1425,6 +1460,48 @@ mod tests {
         assert_eq!(TAKEN_UP.take(), [(vec![range], true)]);
         assert!((compartment.regions().range(2 << 30..)).all(|(_, region)| region.there));
         assert_eq!(compartment.regions().range(2 << 30..).count(), 2);
+    }
+
+    /// What the processor goes to a handler by is taken up as the partition is made, each time it is, and
+    /// what is named later at once.
+    #[test]
+    fn x_fr33_the_way_to_a_handler_is_there_before_a_thread_runs() {
+        let mut pages = Pages::new(4);
+        let memory = pages.bytes_mut().as_mut_ptr();
+        let compartment =
+            Compartment::<Fake<false>>::resting(SyscallTrap::Target, Ways::new(1 << 40));
+        let page = |index: u64| (2 << 30) + index * PAGE;
+        for index in 0..4 {
+            // SAFETY: the pages outlive the compartment's use of them, which runs nothing.
+            unsafe {
+                let memory = memory.add((index * PAGE) as usize);
+                compartment.attach(page(index), memory, PAGE as usize, true)
+            }
+            .unwrap();
+        }
+        compartment.on_way_to_handler(page(0), PAGE, true);
+        compartment.on_way_to_handler(page(1), PAGE, false);
+        assert!(TAKEN_UP.take().is_empty(), "there is no partition");
+        let there = || -> Vec<bool> {
+            (compartment.regions().range(page(0)..))
+                .map(|(_, region)| region.there)
+                .collect()
+        };
+        for others in [vec![], vec![(page(2), PAGE)]] {
+            drop(compartment.awake().unwrap());
+            let written: Vec<_> = [(page(0), PAGE)].into_iter().chain(others).collect();
+            let calls = TAKEN_UP.take();
+            assert_eq!(
+                calls,
+                [(vec![(page(1), PAGE)], false), (written.clone(), true)]
+            );
+            assert_eq!(there(), [true, true, written.len() == 2, false]);
+            if written.len() == 1 {
+                compartment.on_way_to_handler(page(2), PAGE, true);
+                assert_eq!(TAKEN_UP.take(), [(vec![(page(2), PAGE)], true)]);
+            }
+            assert!(compartment.rest(Duration::ZERO).unwrap());
+        }
     }
 
     /// Threads that run one after another at once have a processor each, unless the host has nothing

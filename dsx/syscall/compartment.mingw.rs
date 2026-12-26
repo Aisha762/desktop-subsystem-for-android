@@ -2368,6 +2368,23 @@ mod tests {
         );
     }
 
+    /// The first exception of a new process is that of its first instruction, whose page is not there yet.
+    /// The processor finds all that it goes to the handler by: the thread leaves the compartment for the
+    /// tables that lead to its program, and not once with the exception half way.
+    #[cfg(feature = "counts")]
+    #[test]
+    fn x_fr33_the_first_page_fault_of_a_process_is_not_held_up_on_its_way() {
+        with_door(&notes_the_touch(), TOUCHES, |_, thread, _, _| {
+            let mut frame = thread.frame().unwrap();
+            frame[16] = NO_CODE_AT;
+            thread.set_frame(&frame).unwrap();
+            thread.left_for_host();
+            assert_eq!(thread.run().unwrap(), NO_CODE);
+            let left = thread.left_for_host();
+            assert!(left <= 1, "it left {left} times on the way");
+        });
+    }
+
     /// The same with the program's own fault, and a stop at any time of it.
     #[test]
     fn x_fr33_a_thread_is_stopped_at_any_time_as_it_goes_to_code_that_is_missing() {
