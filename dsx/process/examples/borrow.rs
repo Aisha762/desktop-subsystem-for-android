@@ -48,7 +48,7 @@ mod borrow {
 
     /// Its owner, and any program in a container.
     const WHO: &str = "D:P(A;;GA;;;OW)(A;;GRGW;;;AC)";
-    const ROOM: usize = 1 << 20;
+    const ROOM: usize = 64 << 10;
 
     #[repr(C, align(4096))]
     struct Room([u8; ROOM]);
@@ -93,8 +93,7 @@ mod borrow {
             OwnedHandle::from_raw_handle(handle.cast())
         };
         let mut file = BorrowedFile::new(lent, lender.as_handle(), 1)?;
-        // SAFETY: bytes, of which any are right.
-        let mut room: Box<Room> = unsafe { Box::new_zeroed().assume_init() };
+        let mut room = Box::new(Room([0; ROOM]));
         let (mut at, mut sum) = (0, 0u64);
         while at < file.len() {
             // SAFETY: the room is looked at only once the read is over.
