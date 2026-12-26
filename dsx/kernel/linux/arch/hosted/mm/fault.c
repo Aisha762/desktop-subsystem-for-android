@@ -122,15 +122,21 @@ int hosted_user_fault(unsigned long address, unsigned int access, bool own)
 		 * host's call to touch a page near this one. What a fault entered that is tried again is told
 		 * of with the rest, and one that is over without the lock of the address space takes it.
 		 */
-		if (fault & VM_FAULT_COMPLETED && mapped.start < mapped.end) {
+		if (fault & VM_FAULT_COMPLETED && (walks || mapped.start < mapped.end)) {
 			mmap_read_lock(mm);
 			hosted_space_mapped(mm, &mapped);
+			/* So ends each first write to a page of memory that processes share. */
+			if (walks) {
+				hosted_walk_goes_on_again(mm, address, &run);
+				hosted_walk_over(mm, &run, true);
+				walks = false;
+			}
 			mmap_read_unlock(mm);
 		} else if (!(fault & (VM_FAULT_COMPLETED | VM_FAULT_RETRY))) {
 			hosted_space_mapped(mm, &mapped);
 		}
-		if (walks && (fault & (VM_FAULT_COMPLETED | VM_FAULT_RETRY | VM_FAULT_ERROR))) {
-			hosted_walk_over(mm, &run, !(fault & (VM_FAULT_COMPLETED | VM_FAULT_RETRY)));
+		if (walks && (fault & (VM_FAULT_RETRY | VM_FAULT_ERROR))) {
+			hosted_walk_over(mm, &run, !(fault & VM_FAULT_RETRY));
 			walks = false;
 		}
 		current->thread.touched = 0;

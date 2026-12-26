@@ -581,6 +581,14 @@ void hosted_walk_goes_on(struct vm_area_struct *vma, unsigned long address, stru
 	spin_unlock(&walks->lock);
 }
 
+void hosted_walk_goes_on_again(struct mm_struct *mm, unsigned long address, struct hosted_run *run)
+{
+	struct vm_area_struct *vma = vma_lookup(mm, address);
+
+	if (vma && run->to <= vma->vm_end && (vma->vm_flags & VM_WRITE) && can_be_walked(vma))
+		hosted_walk_goes_on(vma, address, run);
+}
+
 void hosted_walk_over(struct mm_struct *mm, struct hosted_run *run, bool held)
 {
 	current->thread.run = NULL;
