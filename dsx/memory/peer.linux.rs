@@ -15,6 +15,9 @@
 //!   container's `/proc` for reading, and the host lets such a read reach a page whatever the
 //!   process's code may do with it (as a debugger reads), which a page the kernel took away to
 //!   learn whether it is used needs: that page is there, but the guest's code may not touch it.
+//! - Where a page is looked for that may be somewhere else ([`Peer::read_allowed`]), reading goes
+//!   through `process_vm_readv`, which the allowlist names as well. It finds nothing where the
+//!   process's code may not read, and has the host put nothing there.
 //! - Writing goes through `process_vm_writev`, which the container's allowlist names. Landlock
 //!   lets nothing in the container write to `/proc`, so a write reaches only what the process's
 //!   code may write itself.
@@ -79,6 +82,37 @@ impl Peer {
                 }
                 _ => error,
             })
+    }
+
+    pub(crate) fn read_allowed(&self, address: u64, into: &mut [u8]) -> Result<()> {
+        let pid = self.pid.load(Ordering::Acquire);
+        let mut done = 0;
+        while done < into.len() {
+            let len = into.len() - done;
+            let local = libc::iovec {
+                iov_base: into[done..].as_mut_ptr().cast(),
+                iov_len: len,
+            };
+            let remote = libc::iovec {
+                iov_base: (address + done as u64) as *mut libc::c_void,
+                iov_len: len,
+            };
+            // SAFETY: the call writes only `into`, and reads the peer's memory.
+            match unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) } {
+                read if read > 0 => done += read as usize,
+                0 => return Err(ErrorKind::UnexpectedEof.into()),
+                _ => {
+                    let error = Error::last_os_error();
+                    // One that was killed runs nothing and has no change made, and its memory is
+                    // there while the descriptor is.
+                    return match error.raw_os_error() {
+                        Some(libc::ESRCH) => self.read(address, into),
+                        _ => Err(error),
+                    };
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn goes_on_as(&self, pid: libc::pid_t) {

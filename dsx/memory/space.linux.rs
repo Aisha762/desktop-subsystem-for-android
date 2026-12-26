@@ -734,7 +734,9 @@ impl AddressSpace {
             return Ok(());
         }
         let place = self.room.shelf(from);
-        self.calls.look_after(place, end - from, self.still)
+        // The kernel's process looks for pages on their places whether the process's code runs or not, so
+        // no place may be read or written before it is looked after.
+        self.calls.look_after(place, end - from, false)
     }
 
     /// Has the host's page of zeros be at `start` in place of the pool's that `run` shows there, if that

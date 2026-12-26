@@ -140,6 +140,13 @@ impl Peer {
         self.0.read(address, into)
     }
 
+    /// As [`Peer::read`], but it fails where the peer's code may not read, and leaves nothing there.
+    /// Read the other way, private memory with no access has a page of zeros from then on.
+    #[cfg(target_os = "linux")]
+    pub fn read_allowed(&self, address: u64, into: &mut [u8]) -> Result<()> {
+        self.0.read_allowed(address, into)
+    }
+
     /// The peer's memory is written as that of the process `pid` from now on, a child of this one that has
     /// the same memory and stays when the peer itself is killed. It is read as before.
     #[cfg(target_os = "linux")]

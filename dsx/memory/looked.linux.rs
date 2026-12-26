@@ -602,6 +602,12 @@ impl Calls for Looked {
         }
         // The pages may be on their way there.
         self.settle()?;
+        // One that no thread touched yet is not there. Once it is looked after a touch or a read of it
+        // would fail, and it reads as zeros until then: a read has the host's page of zeros be there.
+        let mut bytes = [0; PAGE as usize];
+        for page in 0..len / PAGE {
+            self.inner.read(at + page * PAGE, &mut bytes)?;
+        }
         let Some(outside) = &self.outside else {
             return Ok(());
         };

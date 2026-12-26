@@ -10,7 +10,7 @@ use dsx_memory::{
 };
 use std::io::{Error, Result};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const POOL: u64 = 48 * PAGE;
@@ -30,6 +30,8 @@ fn reserve(len: u64) -> u64 {
 struct Counted {
     inner: local::Local,
     count: Arc<AtomicU32>,
+    /// An address at which nobody may find or leave anything after any call. 0 for none.
+    bare: Arc<AtomicU64>,
 }
 
 impl Counted {
@@ -37,14 +39,27 @@ impl Counted {
         self.count.fetch_add(1, Ordering::Relaxed);
         &mut self.inner
     }
+
+    fn is_bare(&self) {
+        let at = self.bare.load(Ordering::Relaxed);
+        if at != 0 {
+            let mut bytes = [1; 8];
+            assert!(copy(false, at, bytes.as_mut_ptr()).is_err(), "a read");
+            assert!(copy(true, at, bytes.as_mut_ptr()).is_err(), "a write");
+        }
+    }
 }
 
 impl Calls for Counted {
     fn map(&mut self, address: u64, len: u64, access: Access, shows: Shows) -> Result<()> {
-        self.one().map(address, len, access, shows)
+        self.one().map(address, len, access, shows)?;
+        self.is_bare();
+        Ok(())
     }
     fn protect(&mut self, address: u64, len: u64, access: Access) -> Result<()> {
-        self.one().protect(address, len, access)
+        self.one().protect(address, len, access)?;
+        self.is_bare();
+        Ok(())
     }
     fn move_pages(&mut self, from: u64, len: u64, to: u64) -> Result<()> {
         self.one().move_pages(from, len, to)
@@ -86,6 +101,7 @@ struct Guest {
     pool: Arc<Pool>,
     space: AddressSpace,
     count: Arc<AtomicU32>,
+    bare: Arc<AtomicU64>,
     at: u64,
 }
 
@@ -99,11 +115,12 @@ fn guest(looked: bool) -> Guest {
     let file = Arc::new(unsafe { PoolFile::open(copy as usize, POOL) });
     let room = Room::new(reserve(Room::len_for(POOL)), POOL);
     let at = reserve(GUEST);
-    let count = Arc::new(AtomicU32::new(0));
+    let (count, bare) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(0)));
     let calls = Box::new(Counted {
         // SAFETY: the room and the guest's addresses were set aside above for this alone.
         inner: unsafe { local::Local::new(file) }.unwrap(),
         count: count.clone(),
+        bare: bare.clone(),
     });
     let calls: Box<dyn Calls> = match looked {
         true => Box::new(Looked::new(
@@ -119,6 +136,7 @@ fn guest(looked: bool) -> Guest {
         pool,
         space,
         count,
+        bare,
         at,
     }
 }
@@ -579,6 +597,77 @@ fn nfr1_a_fork_asks_nothing_for_pages_that_were_moved() {
     assert!(!g.write(second, [1; 8]));
     assert_eq!(g.asks(&[own(second, 1, 0, BOTH)]), 0);
     assert!(g.write(second, [2; 8]));
+}
+
+/// A page that no thread touched yet, where the process was asked for it, is zeros still once the program
+/// forked, and so is a copy of it.
+#[test]
+fn nfr1_a_page_that_nobody_touched_is_zeros_after_a_fork() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    // Between these is too little to be looked after.
+    for index in [3, 10] {
+        let beside = Change::Map {
+            guest: g.page(index),
+            pages: 1,
+            at: (40 + index % 3) * PAGE,
+            access: BOTH,
+        };
+        g.asks(&[beside]);
+    }
+    let first = g.page(5);
+    assert_ne!(g.asks(&[own(first, 3, 0, BOTH)]), 0);
+    assert!(g.write(g.page(6), [7; 8]));
+    let all = Change::ReadOnly {
+        guest: first,
+        pages: 3,
+    };
+    assert_eq!(g.asks(&[all]), 0);
+    let copy = Change::Copy {
+        at: 20 * PAGE,
+        from: 2 * PAGE,
+    };
+    g.asks(&[copy, own(g.page(60), 1, 20 * PAGE, BOTH)]);
+    assert_eq!(g.read(g.page(60)), Some([0; 8]));
+    for (index, has) in [(5, 0), (6, 7), (7, 0)] {
+        assert_eq!(g.read(g.page(index)), Some([has; 8]));
+        assert!(!g.write(g.page(index), [1; 8]));
+    }
+    assert_eq!(g.asks(&[own(first, 3, 0, BOTH)]), 0);
+    assert!(g.write(first, [2; 8]));
+}
+
+/// The kernel's process looks for a page on its place first, at any time: while the places are made ready
+/// for another page, it finds nothing there and leaves nothing, whether the program's code runs or not.
+#[test]
+fn nfr1_a_place_without_its_page_is_bare_while_others_are_made_ready() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    let at = g.page(3);
+    g.asks(&[own(at, 1, 0, BOTH)]);
+    assert!(g.write(at, [7; 8]));
+    g.asks(&[own(at, 1, 0, Access::READ)]);
+    let other = g.space.room().shelf(25 * PAGE);
+    g.bare.store(other, Ordering::Relaxed);
+    let copy = Change::Copy {
+        at: 20 * PAGE,
+        from: 0,
+    };
+    let unmap = Change::Unmap {
+        guest: at,
+        pages: 1,
+    };
+    assert_ne!(
+        g.asks_still(&[copy, unmap, own(at, 1, 20 * PAGE, BOTH)]),
+        0,
+        "the places are not there yet"
+    );
+    assert_eq!(g.read(at), Some([7; 8]));
+    assert_eq!(g.read(other), None);
 }
 
 /// A process that was just started may not run yet, and its first thread's pages wait for none of it.

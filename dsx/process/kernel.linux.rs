@@ -802,14 +802,18 @@ impl Guest {
     }
 
     /// Reads the bytes of the process's own memory that stand for those from byte `at` of the
-    /// pool into `into`: from the page's place on the shelf, which cannot be read when the page
-    /// is not there, or else from where the guest has it. The caller sees to it that no change of the
+    /// pool into `into`: from the page's place on the shelf, where the process may read nothing when
+    /// the page is not there, or else from where the guest has it. The caller sees to it that no change of the
     /// process's memory waits that moves the page or what is at `guest`, and that none is queued
     /// meanwhile (`Host::OWN_MOVES`): between two of the calls that make one either address may show
     /// zeros, and `guest` another page.
     pub fn own_read(&self, at: u64, guest: u64, into: &mut [u8]) -> Result<()> {
-        let mut places = self.own_places(at, guest).into_iter().flatten();
-        if places.any(|place| self.peer.read(place, into).is_ok()) {
+        let [shelf, there] = self.own_places(at, guest);
+        // The places around may be made ready meanwhile for a page beside this one, which must find
+        // and leave nothing on them.
+        if shelf.is_some_and(|place| self.peer.read_allowed(place, into).is_ok())
+            || there.is_some_and(|place| self.peer.read(place, into).is_ok())
+        {
             return Ok(());
         }
         Err(Error::other("the process has no such page of its own"))
