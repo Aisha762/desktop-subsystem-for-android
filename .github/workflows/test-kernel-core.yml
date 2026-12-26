@@ -2060,15 +2060,23 @@ jobs:
           ECHO_PIPE: '\\.\pipe\dsx.test.echo'
         run: |
           cargo build -q -p dsx-process --bins --example lose --example echo
-          bash ../.github/scripts/kernel/again.sh ../.scratch/kernel-core/out "$RUNNER_TEMP" 20 target/debug
+          bash ../.github/scripts/kernel/again.sh whole ../.scratch/kernel-core/out "$RUNNER_TEMP" 10 target/debug
 
       # Last, as these are other builds of the kernel's program and its guest processes' than the ones
-      # above.
+      # above: they say what a thread did last.
+      - name: Have the first program run another in thousands of processes
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          cargo build -q -p dsx-process --bins --features settle-dump
+          bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 8 target/debug
+
       - name: Start thousands of children one after another
         if: ${{ !cancelled() && matrix.computer == 1 }}
         working-directory: dsx
         run: |
-          cargo build -q -p dsx-process --bins --features settle-dump
           bash ../.github/scripts/kernel/spawns.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/spawns.txt" ../.github/scripts/kernel/timed.sh 600 target/debug/dsx-process-kernel.exe
 
   windows-tests:
