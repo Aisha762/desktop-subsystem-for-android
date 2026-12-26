@@ -79,9 +79,11 @@ pub(crate) fn kernel_fault(exit: &Exit) -> (u64, u64) {
     }
 }
 
-/// Whether the kernel's code touched memory that it could not: it does that again when it goes on.
+/// Whether the kernel's code touched memory that it could not: it does that again when it goes on. A
+/// fault with ring 3's bit is none of that code's, whatever it was made in.
 pub(crate) fn is_touch(exit: &Exit) -> bool {
-    matches!(exit, Exit::KernelFault { vector: 14, .. })
+    const RING3: u32 = 1 << 2;
+    matches!(exit, Exit::KernelFault { vector: 14, code, .. } if code & RING3 == 0)
 }
 
 /// The instruction the thread stands at.
