@@ -48,6 +48,7 @@
 #include <asm/state.h>
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
+#include <asm/walks.h>
 #include <asm/touched.h>
 
 /*
@@ -118,9 +119,14 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 	mm->context.device_holds = false;
 	INIT_LIST_HEAD(&mm->context.pieces);
 	mm->context.held = NULL;
+	mm->context.walks = NULL;
 	mm->context.passes = NULL;
 	mm->context.host_at = 0;
 	mm->context.vdso = 0;
+#ifdef CONFIG_HOSTED_ARM64
+	/* The host's process may have been another program's. */
+	mm->context.forgot = -1;
+#endif
 	mm->context.state = HOSTED_STATE_FRONT;
 	mm->context.own = HOSTED_STATE_FRONT;
 	atomic_set(&mm->context.callers, 0);
@@ -408,6 +414,7 @@ void __wrap_exit_mmap(struct mm_struct *mm)
 void destroy_context(struct mm_struct *mm)
 {
 	space_over(mm);
+	hosted_walks_end(mm);
 	hosted_leave_end(mm);
 	hosted_touched_end(mm);
 	hosted_program_end(mm);
@@ -1128,11 +1135,18 @@ void hosted_space_mapped(struct mm_struct *mm, const struct hosted_mapped *mappe
  * The tables may have changed since a page of the run came, as by a fork or an unmapping of another
  * thread's: what they hold now is what the host is told, as in hosted_space_mapped().
  */
+void hosted_run_tell(struct mm_struct *mm, struct hosted_run *run)
+{
+	if (run->mapped.start < run->mapped.end)
+		sync(mm, run->mapped.start, run->mapped.end, HOSTED_SPENT_FAULT, false);
+	run->mapped = (struct hosted_mapped){ .start = ULONG_MAX };
+}
+
 void hosted_run_end(struct mm_struct *mm, struct hosted_run *run)
 {
 	if (run->mapped.start < run->mapped.end) {
 		mmap_read_lock(mm);
-		sync(mm, run->mapped.start, run->mapped.end, HOSTED_SPENT_FAULT, false);
+		hosted_run_tell(mm, run);
 		mmap_read_unlock(mm);
 	}
 	while (run->left) {
@@ -1593,5 +1607,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long address)
 
 void flush_tlb_range(struct vm_area_struct *vma, unsigned long start, unsigned long end)
 {
+	/* As mremap() moved them. */
+	hosted_walks_gone(vma->vm_mm, start, end);
 	take_away(vma->vm_mm, start, end, HOSTED_SPENT_FLUSH_RANGE);
 }

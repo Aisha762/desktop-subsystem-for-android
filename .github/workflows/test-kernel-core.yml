@@ -7,13 +7,15 @@
 # Five kernels are built, each in a job of its own with its own compiler cache, and each
 # Windows job starts when the kernel it runs is built, not when all three are:
 #
-#   build (the kernel) -> linux, windows
+#   build (the kernel) -> linux, windows, windows-first
 #   build-tests (the kernel that tests itself) -> windows-tests
-#   build-locks (the kernel whose waiters for a lock sleep, for both processors) -> windows-locks
+#   build-locks (the kernel whose waiters for a lock sleep, for both processors) -> windows-locks,
+#   linux-locks
 #   build-android (the kernel with Android's options) -> windows-binder
 #   build-arm64 (the kernel for ARM64 hosts) -> linux-arm64, windows-arm64-kernel
 #   build-macos (the ARM64 kernel for macOS, 16 KiB blocks for its own mappings): its image is
-#   for the Mac's package and for the test on a Mac with the hypervisor, which no runner has.
+#   for the Mac's package and for the test on a Mac with the hypervisor, which no runner has
+#   (macos-device).
 #   windows-arm64 needs no kernel and starts at once.
 
 name: Core kernel test
@@ -58,7 +60,8 @@ jobs:
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
       # The kernel under test carries one program, tests/init.S, as its /init, and the device
       # that an app's VPN needs, which the program makes.
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsx/kernel/linux/tests/init.config
+      # Every stage of the build configures the kernel by this file, which the step below makes.
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -105,6 +108,7 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          cp dsx/kernel/linux/tests/init.config "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
@@ -287,6 +291,15 @@ jobs:
             exit 1
           fi
           bash ../.github/scripts/kernel/astray.sh "timeout 120" target/debug/examples/enter "$DSX_KERNEL_OUT/vmlinux"
+
+      # A Linux host gives a program its memory in its own way, and has the same bounds.
+      - name: Have a program write much new memory in order
+        working-directory: dsx
+        run: |
+          cargo build -q -p dsx-process --bin dsx-process-kernel
+          # A guest process's program has the C library in it: nothing of the host's is loaded beside it.
+          cargo rustc -q -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+          bash ../.github/scripts/kernel/walks.sh "$DSX_KERNEL_OUT" "$RUNNER_TEMP/walks.txt" timeout 120 target/debug/dsx-process-kernel
 
       # The same kernel with nothing said starts its own /init. The example runs no guest
       # process, so what is required is that the kernel gets to starting it; the rest is shown,
@@ -682,6 +695,50 @@ jobs:
           path: .scratch/kernel-core/ccache
           key: ${{ steps.ccache.outputs.cache-primary-key }}
 
+  # What a Mac shows and no runner can, for one run there: everything it takes is in it, signed for
+  # Hypervisor.framework on the Mac it runs on. An archive, as an artifact keeps no program's right to run.
+  macos-device:
+    name: Put together what a Mac runs
+    needs: build-macos
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: core-kernel-macos-image
+          path: .scratch/kernel-core/out-arm64-macos
+
+      - name: Put it together
+        run: |
+          bundle=$PWD/.scratch/inside-on-device
+          cd dsx
+          bash ../.github/scripts/kernel/built.sh "$bundle" inside_aarch64 -- test -q --no-run -p dsx-syscall --test inside_aarch64
+          bash ../.github/scripts/kernel/built.sh "$bundle" dsx-process-kernel dsx-process-host on_device -- \
+            build -q -p dsx-process --bins --example on_device --features settle-dump
+          cd ..
+          mv "$bundle/inside_aarch64" "$bundle/door"
+          for program in door dsx-process-kernel dsx-process-host on_device; do
+            codesign --force --sign - --entitlements dsx/syscall/tools/hypervisor.entitlements "$bundle/$program"
+          done
+          cp .scratch/kernel-core/out-arm64-macos/vmlinux .scratch/kernel-core/out-arm64-macos/first.cpio "$bundle/"
+          # Here it says that there is no hypervisor.
+          status=0
+          "$bundle/on_device" || status=$?
+          rm -rf "$bundle/said"
+          [ "$status" -eq 0 ] || [ "$status" -eq 3 ]
+          tar -czf inside-on-device.tar.gz -C .scratch inside-on-device
+
+      - name: Upload it
+        uses: actions/upload-artifact@v4
+        with:
+          name: inside-on-device-macos
+          path: inside-on-device.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
   linux-arm64:
     name: Start the core's kernel in a host process (linux, arm64)
     needs: build-arm64
@@ -990,7 +1047,7 @@ jobs:
           bash ../.github/scripts/kernel/first-program.sh inside "$RUNNER_TEMP/inside.txt"
 
       # Last, as these are other builds of the kernel's program and its guest processes' than the ones
-      # above. With the kernel in a process of its own, and with its code in the programs' compartments.
+      # above. The kernel's code does not run in the compartments of an ARM64 processor yet.
       - name: Run many children of one program after another
         working-directory: dsx
         run: |
@@ -1000,7 +1057,6 @@ jobs:
           fi
           cargo build -q -p dsx-process --bins --features settle-dump
           bash ../.github/scripts/kernel/children.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/children.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
-          bash ../.github/scripts/kernel/children.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/children-inside.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe --kernel-inside
 
       # A program's code gets to none of the kernel's memory, wherever the kernel's code runs.
       - name: Have programs try to reach the kernel's memory
@@ -1011,7 +1067,15 @@ jobs:
             exit 0
           fi
           bash ../.github/scripts/kernel/apart.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/apart.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
-          bash ../.github/scripts/kernel/apart.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/apart-inside.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe --kernel-inside
+
+      - name: Have a program write much new memory in order
+        working-directory: dsx
+        run: |
+          if ! target/debug/examples/hypervisor.exe; then
+            echo "::notice::the program did not run: this runner's hypervisor makes no compartments"
+            exit 0
+          fi
+          bash ../.github/scripts/kernel/walks.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/walks.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
 
       # What a VM user's data is after it moved: the last version of DSA with a VM makes it, and
       # checks against the same example files that it does. The kernel here mounts it as
@@ -1024,6 +1088,37 @@ jobs:
             exit 0
           fi
           bash ../subsystems/dsa/guest/moved-data-test/run.sh target/debug/dsx-process-kernel.exe ../.scratch/kernel-core/out-arm64/vmlinux ../.scratch/kernel-core/out-arm64/moved
+
+      # What an ARM PC shows and this runner cannot, for one run there: everything it takes is in it, the
+      # C library too, so the PC needs nothing else. Here it says that there is no hypervisor.
+      - name: Put together what an ARM PC runs
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          bundle=$PWD/.scratch/inside-on-device
+          cd dsx
+          bash ../.github/scripts/kernel/built.sh "$bundle" inside_aarch64 -- \
+            test -q --no-run --target-dir target/device -p dsx-syscall --test inside_aarch64
+          bash ../.github/scripts/kernel/built.sh "$bundle" dsx-process-kernel dsx-process-host on_device -- \
+            build -q --target-dir target/device -p dsx-process --bins --example on_device --features settle-dump
+          cd ..
+          mv "$bundle/inside_aarch64.exe" "$bundle/door.exe"
+          cp .scratch/kernel-core/out-arm64/vmlinux .scratch/kernel-core/out-arm64/first.cpio "$bundle/"
+          rm -rf dsx/target/device
+          status=0
+          "$bundle/on_device.exe" || status=$?
+          rm -rf "$bundle/said"
+          [ "$status" -eq 0 ] || [ "$status" -eq 3 ]
+
+      - name: Upload what an ARM PC runs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: inside-on-device-windows-arm64
+          path: .scratch/inside-on-device
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Drop what the cache does not need
         if: ${{ !cancelled() && steps.cargo.outputs.cache-hit != 'true' }}
@@ -1198,7 +1293,7 @@ jobs:
   # The order of memory that a lock gives is the processor's, so both processors run them.
   windows-locks:
     name: Test the locks whose waiters sleep (windows, ${{ matrix.name }})
-    needs: [build, build-locks]
+    needs: build-locks
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -1236,26 +1331,27 @@ jobs:
           cargo build -q -p dsx-process
           bash ../.github/scripts/kernel/locks.sh ../.github/scripts/kernel/timed.sh target/debug/dsx-process-kernel.exe ../.scratch/kernel-core/out-locks/vmlinux "$RUNNER_TEMP"
 
-      # Only a kernel whose locks sleep runs its code in its programs' compartments, which so far are
-      # those of x86-64. The first programs are the ones of the other kernel.
-      - name: Download the first programs
-        if: ${{ !cancelled() && matrix.name == 'x64' }}
+  # The x86-64 kernel is one image for every host, so its locks sleep on a Linux host too, where none of
+  # their holders is in a program's process. The same tests, which also say what a lock costs there.
+  linux-locks:
+    name: Test the locks whose waiters sleep (linux, x86_64)
+    needs: build-locks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the kernel
         uses: actions/download-artifact@v4
         with:
-          name: core-kernel-image
-          path: .scratch/kernel-core/out
+          name: core-kernel-locks-x86_64-image
+          path: .scratch/kernel-core/out-locks
 
-      # No lock is tortured beside them.
-      - name: Run programs with the kernel's code in their compartments
-        if: ${{ !cancelled() && matrix.name == 'x64' }}
+      - name: Run the tests of the kernel's locks
         working-directory: dsx
-        env:
-          KERNEL_OPTIONS: locktorture.nwriters_stress=0
         run: |
-          cp ../.scratch/kernel-core/out/first.cpio ../.scratch/kernel-core/out-locks/
-          cargo build -q -p dsx-process --bins --features settle-dump
-          bash ../.github/scripts/kernel/children.sh ../.scratch/kernel-core/out-locks "$RUNNER_TEMP/children-inside.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe --kernel-inside
-          bash ../.github/scripts/kernel/apart.sh ../.scratch/kernel-core/out-locks "$RUNNER_TEMP/apart-inside.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe --kernel-inside
+          cargo build -q -p dsx-process
+          bash ../.github/scripts/kernel/locks.sh timeout target/debug/dsx-process-kernel ../.scratch/kernel-core/out-locks/vmlinux "$RUNNER_TEMP"
 
   build-android:
     name: Build the kernel with Android's options (x86_64)
@@ -1551,6 +1647,57 @@ jobs:
             echo "the kernel did not get to starting its first program" >&2
             exit 1
           fi
+
+      # The programs and test executables that the build linked are made again by the next run
+      # in seconds and are the large part of the folder; the compiled dependencies stay.
+      - name: Drop what the cache does not need
+        if: ${{ !cancelled() && steps.cargo.outputs.cache-hit != 'true' }}
+        run: |
+          find dsx/target -type f \( -name '*.exe' -o -name '*.pdb' \) -delete 2>/dev/null || true
+          find dsx/target/*/deps dsx/target/*/examples dsx/target/*/ -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.d' -delete 2>/dev/null || true
+          du -sh dsx/target ~/.cargo/registry ~/.cargo/git 2>/dev/null || true
+
+      - name: Keep the cargo cache
+        if: ${{ !cancelled() && steps.cargo.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            dsx/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  # The first programs, with the kernel's code in their compartments. A kernel that has no place there does
+  # not start, and a program that has no way into it is ended, so each run that passes had it there.
+  windows-first:
+    name: Run the kernel's first programs (windows, x64)
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      # The cache of the job `windows`, which keeps it.
+      - name: Take the cargo cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            dsx/target
+          key: core-kernel-cargo-windows-${{ runner.os }}-${{ hashFiles('dsx/Cargo.lock') }}-${{ hashFiles('dsx/**/*.rs', 'dsx/**/Cargo.toml') }}
+          restore-keys: |
+            core-kernel-cargo-windows-${{ runner.os }}-${{ hashFiles('dsx/Cargo.lock') }}-
+            core-kernel-cargo-windows-${{ runner.os }}-
+
+      - name: Download the kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: core-kernel-image
+          path: .scratch/kernel-core/out
 
       # The whole way: the kernel's process starts a host process for the program, the
       # program's code runs in its compartment, and its system calls reach the kernel. The
@@ -1848,7 +1995,7 @@ jobs:
           bash ../.github/scripts/kernel/first-program.sh inside "$RUNNER_TEMP/inside.txt"
 
       # Last, as these are other builds of the kernel's program and its guest processes' than the ones
-      # above. The kernel whose code runs in the programs' compartments is the one of windows-locks.
+      # above.
       - name: Run many children of one program after another
         working-directory: dsx
         run: |
@@ -1861,24 +2008,10 @@ jobs:
         run: |
           bash ../.github/scripts/kernel/apart.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/apart.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
 
-      # The programs and test executables that the build linked are made again by the next run
-      # in seconds and are the large part of the folder; the compiled dependencies stay.
-      - name: Drop what the cache does not need
-        if: ${{ !cancelled() && steps.cargo.outputs.cache-hit != 'true' }}
+      - name: Have a program write much new memory in order
+        working-directory: dsx
         run: |
-          find dsx/target -type f \( -name '*.exe' -o -name '*.pdb' \) -delete 2>/dev/null || true
-          find dsx/target/*/deps dsx/target/*/examples dsx/target/*/ -maxdepth 1 -type f -perm -u+x ! -name '*.so' ! -name '*.d' -delete 2>/dev/null || true
-          du -sh dsx/target ~/.cargo/registry ~/.cargo/git 2>/dev/null || true
-
-      - name: Keep the cargo cache
-        if: ${{ !cancelled() && steps.cargo.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            dsx/target
-          key: ${{ steps.cargo.outputs.cache-primary-key }}
+          bash ../.github/scripts/kernel/walks.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/walks.txt" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
 
   windows-tests:
     name: Run the kernel's own tests of BPF's programs, its memory and its mappings (windows, x64)
