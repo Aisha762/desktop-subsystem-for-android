@@ -26,13 +26,14 @@ use crate::layout::{
 };
 use dsx_memory::calls::{move_whole_or_by_page, protection, within_file, NO_ACCESS};
 use dsx_memory::outside::Outside;
-use dsx_memory::{Access, Calls, Looked, Peer, Pool, Shows};
+use dsx_memory::{Access, Calls, Looked, Peer, Pool, Room, Shows};
 use dsx_syscall::channel::Socket;
 use dsx_syscall::pass::Filters;
 use dsx_syscall::trap::CODE_AT;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -154,18 +155,41 @@ pub(crate) struct Mapper {
 /// Has the kernel's process change the memory of the calling process by itself from now on, where the
 /// host lets it ([`dsx_memory::outside`]). The mapper's socket is the process's `socket`, over which
 /// nothing went yet. No descriptor of it stays here. Whether the right to write is changed so too.
-pub(crate) fn offer(socket: &OwnedFd) -> Result<bool> {
+pub(crate) fn offer(socket: &OwnedFd, away: Range<u64>) -> Result<bool> {
     let Ok(memory) = dsx_memory::outside::offer() else {
         // The mapper does all of it then.
         return Ok(false);
     };
     let protects = memory.protects();
+    // Without it nothing can be moved there, which the kernel's process finds at the first page.
+    let _ = look_after_away(&memory, away);
     send(
         socket,
         &[u8::from(protects)],
         Some(memory.descriptor().as_raw_fd()),
     )?;
     Ok(protects)
+}
+
+/// Has pages be able to come to `away` from outside ([`dsx_memory::Room::away`]).
+fn look_after_away(memory: &Outside, away: Range<u64>) -> Result<()> {
+    let len = away.end - away.start;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    // SAFETY: the addresses are the process's own for this, among the host's pages.
+    let made = unsafe {
+        libc::mmap(
+            away.start as *mut libc::c_void,
+            len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            flags,
+            -1,
+            0,
+        )
+    };
+    if made == libc::MAP_FAILED {
+        return Err(Error::last_os_error());
+    }
+    memory.look_after(away.start, len)
 }
 
 impl Mapper {
@@ -197,18 +221,19 @@ impl Mapper {
 
     /// What the process's address space has its calls made by: this, and the kernel's process itself for
     /// what the process lets it do from outside.
-    pub(crate) fn calls(self: &Arc<Self>, peer: &Arc<Peer>) -> Box<dyn Calls> {
+    pub(crate) fn calls(self: &Arc<Self>, peer: &Arc<Peer>, room: Room) -> Box<dyn Calls> {
         // The host refuses every mapping below its own first address, also one with nothing in it. It is
         // the same for each process.
         static LOWEST: OnceLock<u64> = OnceLock::new();
         let lowest = *LOWEST.get_or_init(crate::guest::lowest);
         let (from, to) = crate::registers::addresses();
         let it = self.clone();
-        Box::new(Looked::new(
+        let looked = Looked::new(
             Box::new(Maps(self.clone(), peer.clone())),
             from.max(lowest)..to,
             Box::new(move || it.offered().take()),
-        ))
+        );
+        Box::new(looked.with_away(room.away()))
     }
 
     fn errands(&self) -> &Errands {
@@ -369,6 +394,11 @@ impl Calls for Maps {
             let moved = errands.call(libc::SYS_mremap, moves(from, len, to));
             moved.map(|_| ())
         })
+    }
+
+    fn leave(&mut self) -> Result<()> {
+        self.0.errands().leave_quietly(RINGS);
+        Ok(())
     }
 
     fn empty(&mut self, address: u64, len: u64) -> Result<()> {
@@ -752,7 +782,7 @@ mod tests {
     use super::*;
     use crate::errands::{begin, hold_signals, map, turn_at, PAGES_LEN};
     use dsx_memory::calls::empty_file;
-    use dsx_memory::{AddressSpace, Change, Room};
+    use dsx_memory::{AddressSpace, Change};
     use dsx_syscall::pass::{bpf, Instruction, VERDICT_ALLOW};
     use std::sync::atomic::AtomicU32;
 
@@ -859,8 +889,9 @@ mod tests {
         pool.commit(0, POOL_LEN).unwrap();
         let pages_at = room(PAGES_LEN as u64);
         let (mapper, given) = Mapper::new(&pool, pages_at, room(STACK)).unwrap();
+        let own = Room::new(room(Room::len_for(POOL_LEN)), POOL_LEN);
         if offers {
-            offer(&given.socket).unwrap();
+            offer(&given.socket, own.away()).unwrap();
         }
         let empty = empty_file().unwrap();
         let theirs = [
@@ -871,7 +902,6 @@ mod tests {
         ];
         thread_of(&given, pages_at, MAPPER[1], theirs, none);
         let mapper = Arc::new(mapper);
-        let own = Room::new(room(Room::len_for(POOL_LEN)), POOL_LEN);
         let at = room(POOL_LEN);
         let it = mapper.clone();
         let calls = Looked::new(
@@ -1083,7 +1113,7 @@ mod tests {
             "this test's own program is at {first:#x}"
         );
         let own = Room::new(room(Room::len_for(POOL_LEN)), POOL_LEN);
-        let mut space = AddressSpace::new(it.mapper.calls(&itself()), own).unwrap();
+        let mut space = AddressSpace::new(it.mapper.calls(&itself(), own), own).unwrap();
         space
             .apply([Change::MapOwn {
                 guest: at,

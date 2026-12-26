@@ -7,7 +7,8 @@
 //! are looked after ahead ([`Calls::look_after`]): they are one private mapping that may be read and
 //! written, and holds no page. A touch of it is a fault, as a touch of nothing is. In there a page of the
 //! process's own comes, and loses and gets the right to be written, with no thread of the process. A page
-//! goes with a call that leaves the mapping, so the next one there comes the same way. What a program
+//! goes with a call that leaves the mapping, so the next one there comes the same way: nobody waits for
+//! that call where the host can move the page away first ([`Looked::with_away`]). What a program
 //! reads where it wrote nothing yet is the host's own page of zeros, which is no memory of anybody's
 //! ([`Calls::show_zeros`]), and its first write there only needs the right to.
 //!
@@ -73,6 +74,21 @@ enum Due {
     As { from: u64, write: bool },
     /// The pages may be written, or not any more. Others in between are not there or are so already.
     Rights { write: bool },
+    /// The pages go, to `to` among those that the process gives back ([`Away`]).
+    Away { to: u64 },
+}
+
+/// Addresses that pages go to which the guest has no more. The host takes them back only from a thread of
+/// their process, but they are gone from the guest once they were moved, so nobody waits for that thread.
+struct Away {
+    at: u64,
+    len: u64,
+    /// How many of the bytes have a page, from the first on.
+    used: u64,
+    /// The process was asked to give those back, and may be at it.
+    going: bool,
+    /// Whether a page was ever moved there: the host can, then.
+    works: bool,
 }
 
 /// The calls of an address space, some of them made from here.
@@ -91,6 +107,7 @@ pub struct Looked {
     going: Option<(u64, u64)>,
     /// Those a thread was told of last, which may be there until its code runs.
     told: Option<(u64, u64, Arc<dyn Empties>)>,
+    away: Option<Away>,
 }
 
 /// Whether two runs of bytes have one in common.
@@ -145,7 +162,21 @@ impl Looked {
             thread: None,
             going: None,
             told: None,
+            away: None,
         }
+    }
+
+    /// `away` is looked after by the process itself, before any code of its guest runs, and used for
+    /// nothing else: pages that go are moved there from here, where the host can.
+    pub fn with_away(mut self, away: Range<u64>) -> Self {
+        self.away = Some(Away {
+            at: away.start,
+            len: away.end - away.start,
+            used: 0,
+            going: false,
+            works: false,
+        });
+        self
     }
 
     /// Has the process make every call it was asked for, then does what is due from here.
@@ -173,6 +204,22 @@ impl Looked {
                         .and_then(|()| outside.put(at, &bytes, write))
                 }
                 Due::Rights { write } => self.change_rights(outside, at, len, write),
+                Due::Away { to } => {
+                    let moved = outside.take(at, to, len);
+                    // Some pages the host moves for nobody, and an older one moves none.
+                    let busy = (moved.as_ref().err()).is_some_and(|error| {
+                        matches!(error.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+                    });
+                    let works = moved.is_ok() || busy;
+                    self.away = self.away.take().filter(|away| works || away.works);
+                    if let Some(away) = &mut self.away {
+                        away.works = true;
+                    }
+                    moved.or_else(|_| {
+                        self.inner.empty(at, len)?;
+                        self.inner.finish()
+                    })
+                }
             };
             done.map_err(|error| failed(error, &format!("{what:?}"), at, len))?;
         }
@@ -209,8 +256,14 @@ impl Looked {
     /// The pages from `at`, which are `how`, go and nothing comes there with this change.
     fn go(&mut self, at: u64, len: u64, how: How) -> Result<()> {
         let there = matches!(how, How::Open | How::Closed | How::Zeros);
-        if self.thread.is_none() || !there {
+        if !there {
             return self.vacate(at, len, how);
+        }
+        if self.thread.is_none() {
+            return match self.goes_away(at, len)? {
+                true => Ok(()),
+                false => self.vacate(at, len, how),
+            };
         }
         match &mut self.going {
             None => self.going = Some((at, len)),
@@ -220,6 +273,47 @@ impl Looked {
         }
         self.mark(at, len, How::Missing);
         Ok(())
+    }
+
+    /// Whether the pages from `at`, which are there, are to be moved away once the process made its calls.
+    fn goes_away(&mut self, at: u64, len: u64) -> Result<bool> {
+        let Some(away) = &mut self.away else {
+            return Ok(false);
+        };
+        if len > away.len {
+            return Ok(false);
+        }
+        if away.going {
+            // Mostly it has done so long before.
+            self.inner.finish()?;
+            (away.used, away.going) = (0, false);
+        }
+        if away.used + len > away.len {
+            return Ok(false);
+        }
+        let to = away.at + away.used;
+        away.used += len;
+        self.mark(at, len, How::Missing);
+        if let Some((from, before, Due::Away { to: first })) = self.due.last_mut() {
+            if *from + *before == at && *first + *before == to {
+                *before += len;
+                return Ok(true);
+            }
+        }
+        self.due.push((at, len, Due::Away { to }));
+        Ok(true)
+    }
+
+    /// Has the process give back what was moved away, in its own time.
+    fn give_back(&mut self) -> Result<()> {
+        match &mut self.away {
+            Some(away) if away.used > 0 && !away.going => {
+                away.going = true;
+                self.inner.empty(away.at, away.used)?;
+                self.inner.leave()
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Tells the thread of the pages that it is to take away.
@@ -536,7 +630,8 @@ impl Calls for Looked {
 
     fn finish(&mut self) -> Result<()> {
         self.settle()?;
-        self.tell()
+        self.tell()?;
+        self.give_back()
     }
 
     fn unlooked(&mut self, at: u64) -> Result<Option<(u64, u64)>> {

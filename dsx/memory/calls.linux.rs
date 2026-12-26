@@ -113,6 +113,11 @@ pub trait Calls: Send {
     /// Returns once every call asked for was made.
     fn finish(&mut self) -> Result<()>;
 
+    /// Has every call asked for so far made, without waiting for them.
+    fn leave(&mut self) -> Result<()> {
+        self.finish()
+    }
+
     /// Whether a fresh page at `at` would come with less asked of the process if the addresses around
     /// it were looked after ([`Calls::look_after`]): between which addresses they can be, as far as
     /// this knows.

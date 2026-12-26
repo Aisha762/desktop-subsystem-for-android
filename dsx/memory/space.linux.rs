@@ -56,15 +56,19 @@ use crate::{Access, PAGE};
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::io::{Error, ErrorKind, Result};
+use std::ops::Range;
 use std::os::fd::RawFd;
 
 /// How many pages a page going home moves through the scratch area at once.
 const SCRATCH_PAGES: u64 = 16;
 const SCRATCH: u64 = SCRATCH_PAGES * PAGE;
 
+/// How many bytes there are to move pages to that go for good ([`Room::away`]).
+const AWAY: u64 = 64 * PAGE;
+
 /// What an address space of a guest process keeps among the host's own addresses of the process
 /// (`[host]`): the scratch area that pages going home are filled in, then the shelf, a place for
-/// each page of the pool.
+/// each page of the pool, then a place that pages go away to.
 ///
 /// The kernel's process reads and writes a page of the process's own at its guest address, or at
 /// its place on the shelf ([`Room::shelf`]) when it is there: it reads the place first, since a
@@ -85,7 +89,7 @@ impl Room {
     /// How many bytes the room of a pool of `pool_len` bytes takes. They are addresses only: the
     /// room holds memory for the pages on the shelf.
     pub fn len_for(pool_len: u64) -> u64 {
-        SCRATCH + pool_len
+        SCRATCH + pool_len + AWAY
     }
 
     /// Where the room begins.
@@ -108,6 +112,13 @@ impl Room {
     pub fn shelf(&self, at: u64) -> u64 {
         assert!(at < self.pool_len, "the page is not one of the pool's");
         self.at + SCRATCH + at
+    }
+
+    /// Where pages that the guest has no more may be moved to from outside, for the process to give them
+    /// back to the host in its own time ([`crate::Looked::with_away`]). The process maps it itself.
+    pub fn away(&self) -> Range<u64> {
+        let from = self.at + SCRATCH + self.pool_len;
+        from..from + AWAY
     }
 
     fn scratch(&self) -> u64 {

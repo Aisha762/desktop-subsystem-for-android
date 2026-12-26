@@ -648,7 +648,7 @@ impl Guest {
         let ready = Peer::of(&child).and_then(|peer| {
             let room = Room::new(start.own_at + layout.room, pool.len());
             let peer = Arc::new(peer);
-            let mut space = AddressSpace::new(mapper.calls(&peer), room)?;
+            let mut space = AddressSpace::new(mapper.calls(&peer, room), room)?;
             space.keep(start.own_at, layout.len);
             Ok((peer, space, room))
         });

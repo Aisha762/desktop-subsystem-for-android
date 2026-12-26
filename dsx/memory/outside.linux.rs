@@ -1,6 +1,6 @@
 //! Changes that the kernel's process makes in a guest process's private memory by itself, with no
-//! thread of that process: it puts a page where there is none, and takes and gives back the right to
-//! write to the pages that are there.
+//! thread of that process: it puts a page where there is none, moves one away, and takes and gives back
+//! the right to write to the pages that are there.
 //!
 //! The host has one object for that, a `userfaultfd`. A process makes it for its own memory, and
 //! whoever has the descriptor changes that memory from then on, wherever it is. So the guest process
@@ -44,6 +44,7 @@ const START: u64 = request(0x3f, size_of::<[u64; 3]>());
 const REGISTER: u64 = request(0x00, size_of::<[u64; 4]>());
 const COPY: u64 = request(0x03, size_of::<[u64; 5]>());
 const ZEROS: u64 = request(0x04, size_of::<[u64; 4]>());
+const MOVE: u64 = request(0x05, size_of::<[u64; 5]>());
 const PROTECT: u64 = request(0x06, size_of::<[u64; 3]>());
 
 /// Makes what the calling process's memory is changed by from outside, and finds out what the host does
@@ -132,6 +133,18 @@ impl Outside {
                 0,
             ];
             let told = tell(&self.memory, COPY, &mut asked);
+            (told, asked[4])
+        })
+    }
+
+    /// Moves what is there of the pages from `at` to `to`, where none are and which is looked after too:
+    /// whoever touches them finds them gone, wherever it runs. An error leaves some of them where they
+    /// were. It is always one before Linux 6.8.
+    pub fn take(&self, at: u64, to: u64, len: u64) -> Result<()> {
+        const HOLES_TOO: u64 = 1 << 1;
+        in_parts(len, |done| {
+            let mut asked = [to + done, at + done, len - done, HOLES_TOO, 0];
+            let told = tell(&self.memory, MOVE, &mut asked);
             (told, asked[4])
         })
     }

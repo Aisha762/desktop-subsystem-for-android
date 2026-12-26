@@ -4,7 +4,7 @@
 
 mod local;
 
-use dsx_memory::outside::offer;
+use dsx_memory::outside::{offer, Outside};
 use dsx_memory::{
     Access, AddressSpace, Calls, Change, Empties, Looked, Pool, PoolFile, Room, Shows, PAGE,
 };
@@ -32,6 +32,8 @@ struct Counted {
     count: Arc<AtomicU32>,
     /// An address at which nobody may find or leave anything after any call. 0 for none.
     bare: Arc<AtomicU64>,
+    /// Where it was asked last to let pages go.
+    emptied: Arc<AtomicU64>,
 }
 
 impl Counted {
@@ -65,6 +67,7 @@ impl Calls for Counted {
         self.one().move_pages(from, len, to)
     }
     fn empty(&mut self, address: u64, len: u64) -> Result<()> {
+        self.emptied.store(address, Ordering::Relaxed);
         self.one().empty(address, len)
     }
     fn save(&mut self, from: u64, len: u64, at: u64) -> Result<()> {
@@ -102,11 +105,17 @@ struct Guest {
     space: AddressSpace,
     count: Arc<AtomicU32>,
     bare: Arc<AtomicU64>,
+    emptied: Arc<AtomicU64>,
     at: u64,
 }
 
 /// A guest whose memory is changed from outside where the host lets it, if `looked`.
 fn guest(looked: bool) -> Guest {
+    guest_with(looked, false)
+}
+
+/// As [`guest`], with a place that pages go away to, if `away`.
+fn guest_with(looked: bool, away: bool) -> Guest {
     let pool = Arc::new(Pool::create(POOL).unwrap());
     // SAFETY: a plain call; the copy is the guest's own descriptor of the pool's file.
     let copy = unsafe { libc::dup(pool.handle() as libc::c_int) };
@@ -116,18 +125,33 @@ fn guest(looked: bool) -> Guest {
     let room = Room::new(reserve(Room::len_for(POOL)), POOL);
     let at = reserve(GUEST);
     let (count, bare) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU64::new(0)));
+    let emptied = Arc::new(AtomicU64::new(0));
     let calls = Box::new(Counted {
         // SAFETY: the room and the guest's addresses were set aside above for this alone.
         inner: unsafe { local::Local::new(file) }.unwrap(),
         count: count.clone(),
         bare: bare.clone(),
+        emptied: emptied.clone(),
     });
     let calls: Box<dyn Calls> = match looked {
-        true => Box::new(Looked::new(
-            calls,
-            at..at + GUEST,
-            Box::new(|| offer().ok()),
-        )),
+        true => {
+            let place = room.away();
+            let looked = Looked::new(
+                calls,
+                at..at + GUEST,
+                Box::new(move || {
+                    let outside = offer().ok()?;
+                    if away {
+                        looks_after(&outside, place);
+                    }
+                    Some(outside)
+                }),
+            );
+            Box::new(match away {
+                true => looked.with_away(room.away()),
+                false => looked,
+            })
+        }
         false => calls,
     };
     let mut space = AddressSpace::new(calls, room).unwrap();
@@ -137,8 +161,20 @@ fn guest(looked: bool) -> Guest {
         space,
         count,
         bare,
+        emptied,
         at,
     }
+}
+
+/// What the process does for the place that pages go away to.
+fn looks_after(outside: &Outside, place: std::ops::Range<u64>) {
+    let (at, len) = (place.start, place.end - place.start);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED;
+    let rights = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: the place is the test's room's.
+    let made = unsafe { libc::mmap(at as *mut _, len as usize, rights, flags, -1, 0) };
+    assert_eq!(made as u64, at);
+    outside.look_after(at, len).unwrap();
 }
 
 /// What the host lets be done from outside: nothing (`None`), or whether the right to write too.
@@ -569,6 +605,50 @@ fn nfr1_what_goes_from_a_lone_thread_asks_nothing_of_another() {
     g.space.clear().unwrap();
     assert!(!thread.runs());
     assert_eq!(g.read(at), None);
+}
+
+/// What a program with several threads lets go of is gone at once, without the process: its pages wait
+/// somewhere else for it to give them back. Where the host moves none, the process does it all.
+#[test]
+fn nfr1_what_goes_from_a_program_with_threads_waits_for_no_thread() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest_with(true, true);
+    let place = g.space.room().away();
+    let moves = {
+        // SAFETY: the structure is plain data, and the call fills it.
+        let release = unsafe {
+            let mut name: libc::utsname = std::mem::zeroed();
+            assert_eq!(libc::uname(&mut name), 0);
+            let release = std::ffi::CStr::from_ptr(name.release.as_ptr());
+            release.to_string_lossy().into_owned()
+        };
+        let mut parts = release.split('.').map(|it| it.parse::<u32>().unwrap_or(0));
+        (parts.next(), parts.next()) >= (Some(6), Some(8))
+    };
+    let (at, pages) = (g.page(3), 5);
+    for round in 1..=40u8 {
+        g.asks(&[own(at, pages, 0, BOTH)]);
+        for page in 0..pages {
+            assert_eq!(g.read(at + page * PAGE), Some([0; 8]), "round {round}");
+            assert!(g.write(at + page * PAGE, [round; 8]));
+        }
+        g.asks(&[
+            Change::Unmap { guest: at, pages },
+            Change::Drop {
+                pages,
+                at: 0,
+                own: 0,
+            },
+        ]);
+        for page in 0..pages {
+            assert_eq!(g.read(at + page * PAGE), None, "round {round}");
+        }
+        let from = g.emptied.load(Ordering::Relaxed);
+        assert_eq!(from == place.start, moves, "round {round}");
+        assert_eq!(g.read(place.start), None);
+    }
 }
 
 /// Pages that came to their place with the process's help lose the right to be written without it, as when

@@ -783,7 +783,8 @@ fn run(start: Start) -> std::result::Result<Infallible, Failure> {
     let rights_from_outside = {
         // SAFETY: the kernel's process gave it, and it is closed once the mapper has its own.
         let socket = unsafe { OwnedFd::from_raw_fd(MAPPER[2]) };
-        hands::offer(&ManuallyDrop::new(socket))?
+        let room = Room::new(host_at + layout.room, start.pool_len);
+        hands::offer(&ManuallyDrop::new(socket), room.away())?
     };
     trap::prepare(Setup {
         list: List::first(),
