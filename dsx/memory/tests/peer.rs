@@ -64,8 +64,10 @@ fn x_fr7_a_handle_that_is_taken_over_is_gone_from_the_other_process() {
 fn own_pages(at: u64, pages: usize) -> usize {
     let mut looks: Vec<_> = (0..pages)
         .map(|page| {
-            let mut look = PSAPI_WORKING_SET_EX_INFORMATION::default();
-            look.VirtualAddress = (at + page as u64 * PAGE) as _;
+            let mut look = PSAPI_WORKING_SET_EX_INFORMATION {
+                VirtualAddress: (at + page as u64 * PAGE) as _,
+                ..Default::default()
+            };
             look
         })
         .collect();

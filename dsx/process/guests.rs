@@ -48,7 +48,7 @@ mod moves;
 
 use self::moves::{Claim, Moves};
 use crate::ahead::{Ahead, Counts, Mode};
-use crate::cold::{self, Known};
+use crate::cold;
 use crate::ending::{self, Unexpected, Work};
 use crate::kernel::wait_of;
 use crate::named::{Named, Program};
@@ -2261,8 +2261,8 @@ impl<H: Host> Guests<H> {
             let guest = {
                 let space = locked(&space);
                 let known = match says {
-                    true => Known::Said(space.state),
-                    false => Known::Ran(!still.contains(&number)),
+                    true => cold::Known::Said(space.state),
+                    false => cold::Known::Ran(!still.contains(&number)),
                 };
                 (space.guest.clone()).filter(|_| cold::may_go(known, sounds))
             };
