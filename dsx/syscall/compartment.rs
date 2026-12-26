@@ -1029,6 +1029,15 @@ impl Thread<'_> {
         if held.code as u32 & door::FAULT_RING3 == 0 {
             return Ok(false);
         }
+        #[cfg(feature = "counts")]
+        eprint!(
+            "a page fault of a program's came late, at {:#x} for {:#x} with error code {:#x}, and is \
+             dropped; the thread's last ways, the oldest first:\n{}",
+            held.ip,
+            held.address,
+            held.code,
+            host::trace::said()
+        );
         if held.ip == Doorway::get().interrupt {
             // The stack pointer is the thread's own there.
             self.park(slot, true);
