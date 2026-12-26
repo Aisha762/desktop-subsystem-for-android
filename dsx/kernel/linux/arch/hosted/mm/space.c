@@ -807,22 +807,33 @@ bool hosted_page_none(struct mm_struct *mm, unsigned long address)
 	return !pmd || pte_none(entry_of(pmd, address));
 }
 
-bool hosted_page_none_now(struct mm_struct *mm, unsigned long address)
+unsigned long hosted_page_first_none(struct mm_struct *mm, unsigned long address, unsigned long end)
 {
-	p4d_t *p4d = p4d_offset(pgd_offset(mm, address), address);
-	pud_t *pud;
-	pmd_t table;
+	unsigned long next;
 
-	if (p4d_none(*p4d))
-		return true;
-	pud = pud_offset(p4d, address);
-	if (pud_none(*pud))
-		return true;
-	/* Read once: the entry may go while this looks, and the table stays for as long as this does. */
-	table = pmdp_get_lockless(pmd_offset(pud, address));
-	if (pmd_none(table))
-		return true;
-	return !pmd_leaf(table) && pte_none(ptep_get(pte_offset_kernel(&table, address)));
+	for (address &= PAGE_MASK; address < end; address = next) {
+		p4d_t *p4d = p4d_offset(pgd_offset(mm, address), address);
+		pud_t *pud;
+		pmd_t table;
+		pte_t *pte;
+
+		next = pmd_addr_end(address, end);
+		if (p4d_none(*p4d))
+			return address;
+		pud = pud_offset(p4d, address);
+		if (pud_none(*pud))
+			return address;
+		/* Read once: the entry may go while this looks, and the table stays for as long as this does. */
+		table = pmdp_get_lockless(pmd_offset(pud, address));
+		if (pmd_none(table))
+			return address;
+		if (pmd_leaf(table))
+			continue;
+		for (pte = pte_offset_kernel(&table, address); address < next; address += PAGE_SIZE, pte++)
+			if (pte_none(ptep_get(pte)))
+				return address;
+	}
+	return end;
 }
 
 #ifdef CONFIG_HOSTED_TEST_SPENT
