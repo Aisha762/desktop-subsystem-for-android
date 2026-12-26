@@ -2069,6 +2069,12 @@ jobs:
             exit 1
           fi
           bash ../.github/scripts/kernel/owner-parts.sh "$RUNNER_TEMP/tests.txt"
+          # The ciphers, by the processor's instructions where it has any: the kernel's own tests say what fails.
+          if ! grep -a "hosted_aes: PASSED" "$RUNNER_TEMP/tests.txt" || grep -a "alg: .*fail" "$RUNNER_TEMP/tests.txt"; then
+            echo "a cipher does not do what it should" >&2
+            grep -a "hosted_aes\|alg: " "$RUNNER_TEMP/tests.txt" || true
+            exit 1
+          fi
           # The free pages that each processor keeps for itself join the rest.
           if ! grep -a "hosted_lists: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "the free pages that the processors keep did not go back" >&2

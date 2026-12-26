@@ -118,6 +118,17 @@ first)
     grep "hosted_bytes" "$said" >&2 || true
     exit 1
   fi
+  if ! grep -q "hosted_aes: PASSED" "$said"; then
+    echo "the kernel's AES by the processor's instructions is not the one in C" >&2
+    grep "hosted_aes\|alg: " "$said" >&2 || true
+    exit 1
+  fi
+  grep "hosted_aes: a page takes" "$said"
+  # nfr4_a_program_has_its_vector_registers_after_the_kernel_used_them
+  if ! grep -q "init: the vector registers are the program's own" "$said"; then
+    echo "a program lost what it had in its vector registers as the kernel encrypted" >&2
+    exit 1
+  fi
   if ! grep -q "init: the pages of a lost file are told as lost" "$said"; then
     echo "the program was not told that the file it had mapped was lost" >&2
     exit 1
