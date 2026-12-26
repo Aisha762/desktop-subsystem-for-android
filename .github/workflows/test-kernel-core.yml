@@ -459,7 +459,7 @@ jobs:
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
       # With the options Android needs, as the x86-64 kernel with Android's options has them.
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       # The kernel under test carries one program, tests/init_arm64.S, as its /init.
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
@@ -501,6 +501,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
@@ -580,7 +582,7 @@ jobs:
       DSX_KERNEL_HOST: macos
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64-macos
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -623,6 +625,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
           grep -qx 'CONFIG_HOSTED_GRANULE_16K=y' "$DSX_KERNEL_OUT/.config" \
