@@ -239,10 +239,11 @@ fn spawned(command: &mut Command) -> Result<Child> {
     Ok(child)
 }
 
-/// What the process `pid` runs and has mapped at `at`, in the host's words, for a message.
+/// What the process `pid` runs and has mapped at `at`, in the host's words, for a message, with the flags of that
+/// mapping, which say whether it is looked after from outside.
 fn mapped_at(pid: libc::pid_t, at: u64) -> String {
     let runs = std::fs::read_link(format!("/proc/{pid}/exe"));
-    let maps = match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+    let maps = match std::fs::read_to_string(format!("/proc/{pid}/smaps")) {
         Ok(maps) => maps,
         Err(error) => return format!("no word of its memory ({error})"),
     };
@@ -252,8 +253,15 @@ fn mapped_at(pid: libc::pid_t, at: u64) -> String {
         let (from, to) = (ends.next(), ends.next());
         from.is_some_and(|from| from <= at) && to.is_some_and(|to| at < to)
     };
-    let line = maps.lines().find(has).unwrap_or("nothing");
-    format!("{line}, of {} mappings of {runs:?}", maps.lines().count())
+    let count = (maps.lines()).filter(|line| line.starts_with("VmFlags:"));
+    let count = count.count();
+    let mut from_there = maps.lines().skip_while(|line| !has(line));
+    let line = from_there.next().unwrap_or("nothing");
+    let flags = from_there.find(|line| line.starts_with("VmFlags:"));
+    format!(
+        "{line}, {}, of {count} mappings of {runs:?}",
+        flags.unwrap_or("no flags")
+    )
 }
 
 /// The process `pid` ended, which nobody had it do.
@@ -650,13 +658,12 @@ impl Guest {
         let begins = |bytes: &[u8]| format!("{:02x?}", &bytes[..bytes.len().min(24)]);
         let why = match failed.take() {
             Some((what, at, len, error)) => {
-                // By the process's number, where the first way goes by its memory as it was opened.
-                let mut byte = [0];
-                let again = self.peer.read_allowed(at, &mut byte).err();
                 format!(
-                    "{len:#x} bytes at {at:#x} could not be {what}: {error}; by the process's number: \
-                     {again:?}; there is {}",
-                    mapped_at(self.pid, at)
+                    "{len:#x} bytes at {at:#x} could not be {what}: {error}; {}there is {}; this process \
+                     has {}",
+                    self.peer.said_of(at, len as u64),
+                    mapped_at(self.pid, at),
+                    mapped_at(std::process::id() as libc::pid_t, at)
                 )
             }
             None => format!(
@@ -1714,7 +1721,8 @@ mod tests {
             said.contains("rw") && said.contains(own.to_str().unwrap()),
             "{said}"
         );
-        assert!(mapped_at(pid, 0).starts_with("nothing, of "));
+        assert!(said.contains("VmFlags: rd wr"), "{said}");
+        assert!(mapped_at(pid, 0).starts_with("nothing, no flags, of "));
         assert!(mapped_at(0, 0).starts_with("no word of its memory"));
     }
 

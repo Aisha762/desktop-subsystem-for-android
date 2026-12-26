@@ -184,6 +184,13 @@ impl Peer {
         self.0.fill(at, len)
     }
 
+    /// What each way to read the peer's memory finds in each page of the `len` bytes from `at`, for a message
+    /// about a read that failed.
+    #[cfg(target_os = "linux")]
+    pub fn said_of(&self, at: u64, len: u64) -> String {
+        self.0.said_of(at, len)
+    }
+
     /// The peer's memory is written as that of the process `pid` from now on, a child of this one that has
     /// the same memory and stays when the peer itself is killed. It is read as before.
     #[cfg(target_os = "linux")]

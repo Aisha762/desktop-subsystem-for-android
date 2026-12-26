@@ -144,6 +144,43 @@ impl Peer {
         Ok(())
     }
 
+    pub(crate) fn said_of(&self, at: u64, len: u64) -> String {
+        let pid = self.pid.load(Ordering::Acquire);
+        let fresh = File::open(format!("/proc/{pid}/mem"));
+        let pages = File::open(format!("/proc/{pid}/pagemap"));
+        let word = |done: Result<()>| match done {
+            Ok(()) => "read".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        let mut said = String::new();
+        let mut next = at;
+        while next < at + len {
+            let mut byte = [0];
+            let opened = word(self.memory.read_exact_at(&mut byte, next));
+            let numbered = word(self.read_allowed(next, &mut byte));
+            let anew = match &fresh {
+                Ok(fresh) => word(fresh.read_exact_at(&mut byte, next)),
+                Err(error) => format!("not opened: {error}"),
+            };
+            // After the reads: one of them may have had the page come.
+            let mut entry = [0; 8];
+            let entry = (pages.as_ref().ok())
+                .and_then(|pages| {
+                    pages
+                        .read_exact_at(&mut entry, next / crate::PAGE * 8)
+                        .ok()?;
+                    Some(u64::from_ne_bytes(entry))
+                })
+                .map_or("not told".to_owned(), |entry| format!("{entry:#x}"));
+            said += &format!(
+                "at {next:#x} by the memory opened first: {opened}, by the number: {numbered}, by the \
+                 memory opened now: {anew}, the host's entry: {entry}; "
+            );
+            next = next - next % crate::PAGE + crate::PAGE;
+        }
+        said
+    }
+
     pub(crate) fn goes_on_as(&self, pid: libc::pid_t) {
         self.pid.store(pid, Ordering::Release);
     }
