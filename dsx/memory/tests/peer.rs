@@ -63,12 +63,9 @@ fn x_fr7_a_handle_that_is_taken_over_is_gone_from_the_other_process() {
 /// How many of this process's `pages` pages from `at` on are in the computer's memory for it.
 fn own_pages(at: u64, pages: usize) -> usize {
     let mut looks: Vec<_> = (0..pages)
-        .map(|page| {
-            let mut look = PSAPI_WORKING_SET_EX_INFORMATION {
-                VirtualAddress: (at + page as u64 * PAGE) as _,
-                ..Default::default()
-            };
-            look
+        .map(|page| PSAPI_WORKING_SET_EX_INFORMATION {
+            VirtualAddress: (at + page as u64 * PAGE) as _,
+            ..Default::default()
         })
         .collect();
     // SAFETY: the call reads and writes these structures alone.
