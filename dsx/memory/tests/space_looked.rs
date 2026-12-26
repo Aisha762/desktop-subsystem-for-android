@@ -949,6 +949,46 @@ fn nfr1_a_page_that_comes_back_to_its_place_leaves_the_others_looked_after() {
     assert_eq!(g.read(here + PAGE), Some([0; 8]));
 }
 
+/// The first write after a fork has a copy come beside a page that was away and is back where it was first. The
+/// page it is of is on its place by then.
+#[test]
+fn nfr5_a_copy_comes_beside_a_page_that_came_back_to_its_place() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    let (here, there, other) = (g.page(50), g.page(70), g.page(3));
+    let unmap = |guest| Change::Unmap { guest, pages: 1 };
+    let shares = Change::ReadOnly {
+        guest: g.page(0),
+        pages: GUEST / PAGE,
+    };
+    // What is copied later. Something else comes where it was.
+    g.asks(&[own(other, 1, 2 * PAGE, BOTH)]);
+    assert!(g.write(other, [7; 8]));
+    g.asks(&[own(other, 1, 5 * PAGE, BOTH)]);
+    // Looked after where it came to, which the change of its rights has done, and moved back.
+    g.asks(&[own(here, 1, 30 * PAGE, BOTH)]);
+    assert!(g.write(here, [6; 8]));
+    for (from, to) in [(here, there), (there, here), (here, there), (there, here)] {
+        g.asks(&[unmap(from)]);
+        g.asks(&[own(to, 1, 30 * PAGE, BOTH)]);
+        g.asks(&[shares]);
+        g.asks(&[own(to, 1, 30 * PAGE, BOTH)]);
+    }
+    for (beside, at) in [(here + PAGE, 22), (here - PAGE, 23)] {
+        let copy = Change::Copy {
+            at: at * PAGE,
+            from: 2 * PAGE,
+        };
+        g.asks(&[copy, own(beside, 1, at * PAGE, BOTH)]);
+        assert_eq!(g.read(beside), Some([7; 8]), "{beside:#x}");
+        assert!(g.write(beside, [at as u8; 8]));
+    }
+    assert_eq!(g.read(here), Some([6; 8]));
+    assert_eq!(g.read(g.space.room().shelf(2 * PAGE)), Some([7; 8]));
+}
+
 /// The kernel's process looks for a page on its place first, at any time: while the places are made ready
 /// for another page, it finds nothing there and leaves nothing, whether the program's code runs or not.
 #[test]
