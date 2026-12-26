@@ -126,7 +126,10 @@ static DEFINE_PER_CPU(struct did, programs);
 static DEFINE_PER_CPU(struct did, programs_after);
 /* From when a thread left the kernel's code in the middle until the kernel's process went on with it. */
 static DEFINE_PER_CPU(struct did, handed);
-/* What a look at the counter costs in a compartment, once for each processor. */
+/*
+ * What a look at the counter costs in a compartment at the least, found once for each processor. The mean of
+ * them had the time in it for which the host took the thread off its processor.
+ */
 static DEFINE_PER_CPU(struct did, look);
 /* How often the counter could not be used, so that nothing was added. */
 static DEFINE_PER_CPU(u64, unknown);
@@ -431,17 +434,20 @@ void hosted_spent_enters(long number)
 	times->returned = 0;
 	WRITE_ONCE(door->resumed, 0);
 	if (unlikely(!cost->times) && now) {
+		u64 before = now, least = U64_MAX;
 		unsigned int at;
 
-		/* The first ones find nothing in the processor's caches. */
-		for (at = 0; at < LOOKS; at++)
-			hosted_spent_counter();
-		now = hosted_spent_counter();
-		for (at = 0; at < LOOKS; at++)
-			hosted_spent_counter();
-		cost->times = LOOKS;
-		cost->took = hosted_spent_counter() - now;
-		now = hosted_spent_counter();
+		/* From one reading to the next is one look. */
+		for (at = 0; at < LOOKS; at++) {
+			now = hosted_spent_counter();
+			if (now > before)
+				least = min(least, now - before);
+			before = now;
+		}
+		if (least != U64_MAX) {
+			cost->times = 1;
+			cost->took = least;
+		}
 	}
 	times->row = row_of(number);
 	times->entered = now;
@@ -701,7 +707,7 @@ static void say_inside(void)
 		counted_us(own.took), not_known);
 	pr_info("hosted_inside: ... the programs' own after the host had it go on: %llu times in %llu us; the kernel's process went on with what left %llu us after that, in %llu times; the kernel read its clock %llu times\n",
 		after.times, counted_us(after.took), counted_us(hands.took), hands.times, hosted_clock_reads());
-	pr_info("hosted_inside: a look at the counter takes %llu ns there, so that %llu of them took %llu us of this\n",
+	pr_info("hosted_inside: a look at the counter takes %llu ns there at the least, so that %llu of them took %llu us of this\n",
 		cost.times && frequency ?
 			div64_u64(mul_u64_u64_div_u64(cost.took, NSEC_PER_SEC, frequency), cost.times) :
 			0,
