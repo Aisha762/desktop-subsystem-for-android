@@ -459,7 +459,7 @@ jobs:
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
       # With the options Android needs, as the x86-64 kernel with Android's options has them.
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       # The kernel under test carries one program, tests/init_arm64.S, as its /init.
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
@@ -501,6 +501,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
@@ -580,7 +582,7 @@ jobs:
       DSX_KERNEL_HOST: macos
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64-macos
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
-      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/.scratch/kernel-core/first.config
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
@@ -623,6 +625,8 @@ jobs:
 
       - name: Configure the kernel
         run: |
+          # Its first programs hold memory by io_uring (plain.c), which Android's kernel does without.
+          { cat dsa/kernel/hosted.config; echo CONFIG_IO_URING=y; } > "$DSX_KERNEL_CONFIG"
           dsx/kernel/linux/build.sh config
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
           grep -qx 'CONFIG_HOSTED_GRANULE_16K=y' "$DSX_KERNEL_OUT/.config" \
@@ -1022,7 +1026,9 @@ jobs:
           # And what mounts of an ext4 take, as Android has some sixty.
           bash ../.github/scripts/kernel/mounts.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/mounts" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
           # And files that are the host's files as they are.
-          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
+          cargo build -q -p dsx-process --example borrow
+          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out-arm64 "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/examples/borrow.exe dsx.test.borrow target/debug/dsx-process-kernel.exe --link 'borrow=\\.\pipe\dsx.test.borrow'
+          grep -aF "plain: a program of the host read the files that were lent to it" "$RUNNER_TEMP/plain.txt"
           # Again, with the kernel's process and the guest processes in the host's container, as
           # on x86-64 below. The program of the host tells the kernel in this container that it
           # listens again.
@@ -1809,7 +1815,12 @@ jobs:
 
       - name: Use files that are the host's files as they are
         working-directory: dsx
-        run: bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/dsx-process-kernel.exe
+        env:
+          BORROW_PIPE: '\\.\pipe\dsx.test.borrow'
+        run: |
+          cargo build -q -p dsx-process --example borrow
+          bash ../.github/scripts/kernel/plain.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/plain" ../.github/scripts/kernel/timed.sh 120 target/debug/examples/borrow.exe dsx.test.borrow target/debug/dsx-process-kernel.exe --link "borrow=$BORROW_PIPE"
+          grep -aF "plain: a program of the host read the files that were lent to it" "$RUNNER_TEMP/plain.txt"
 
       # The guest's data on a volume of the host that is full. The first kernel is ended at once
       # with its ext4's journal not written out yet, and then other files take the rest of the
