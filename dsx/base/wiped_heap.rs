@@ -2,14 +2,10 @@
 //! asked for that ([`begin`]).
 //!
 //! A host process of the guest's that is one program's and then the next one's has nothing of the
-//! first in what the heap keeps for its next blocks. Until [`begin`] this is the heap below it as it is,
+//! first in what the heap keeps for its next blocks. Until [`begin`] this is the system's heap as it is,
 //! and costs a look at one word for each block.
 
-#[cfg(windows)]
-use crate::blocks_heap::Blocks as System;
-#[cfg(not(windows))]
-use std::alloc::System;
-use std::alloc::{GlobalAlloc, Layout};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,8 +13,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// A block was overwritten, so the program's heap is this one.
 static WIPED: AtomicBool = AtomicBool::new(false);
 
-/// The heap below, which is the system's or on Windows one of the program's own blocks, and which
-/// the program names as its own with `#[global_allocator]`.
+/// The system's heap, which the program names as its own with `#[global_allocator]`.
 pub struct Wipes;
 
 // SAFETY: every block is the system allocator's, with what the caller gave. One is only written to while
