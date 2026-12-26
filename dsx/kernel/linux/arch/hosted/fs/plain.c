@@ -41,6 +41,7 @@
 
 #include <asm/host.h>
 
+#include "data.h"
 #include "data_inode.h"
 #include "left.h"
 #include "order.h"
@@ -221,6 +222,24 @@ static unsigned long plain_past(struct inode *inode)
 	}
 	mutex_unlock(&di->host_lock);
 	return past;
+}
+
+int hosted_data_lent(struct file *file, unsigned long *open, bool *past)
+{
+	struct inode *inode = file_inode(file);
+	struct data_inode *di = DI(inode);
+	long host;
+
+	if (!plain_file(file))
+		return -EOPNOTSUPP;
+	host = plain_host(inode, false);
+	if (host <= 0)
+		return host ?: -ENODATA;
+	*open = host;
+	mutex_lock(&di->host_lock);
+	*past = !di->unsynced && !READ_ONCE(di->shown.written);
+	mutex_unlock(&di->host_lock);
+	return 0;
 }
 
 /* A large read into memory that the kernel has (straight_fn). */

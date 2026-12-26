@@ -1063,3 +1063,8 @@ call processor_run(processor: u64) -> u64
 /// room for where the file ends, or where the host takes no more at once. A file that is open past the host's
 /// cache only to be read (HOSTED_READ | HOSTED_DIRECT) is read in whole pages into whole pages.
 call file_read_parts(open: u64, at: u64, parts: parts, count: u64) -> i64
+/// Lends the program that serves connection `link` the `length` bytes from byte `from` of an open file, which the
+/// guest's program has at `address`, to read them itself. How that program knows them is as with link_lend, by
+/// `key`. With `past` the host's disk has all of the file. The file may be closed after this. Fails as link_lend
+/// does.
+call link_lend_file(link: u64, open: u64, from: u64, length: u64, address: u64, key: words, past: u64) -> i64

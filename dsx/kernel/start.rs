@@ -692,6 +692,54 @@ fn link_lend(link: u64, address: u64, pages: *const u64, count: u64, key: *const
 }
 }
 
+/// What a program of the host reads to have the `length` bytes from `from` of `file`, and what is kept until it
+/// lets go of them.
+#[cfg(windows)]
+fn lent_file(
+    file: &std::fs::File,
+    address: u64,
+    from: u64,
+    length: u64,
+    past: bool,
+) -> io::Result<(Vec<u8>, crate::links::Kept)> {
+    let (lent, own) = dsx_files::lent_file::LentFile::new(file, address, from, length, past)?;
+    Ok((lent.to_bytes(), Box::new(own)))
+}
+
+#[cfg(not(windows))]
+fn lent_file(
+    _: &std::fs::File,
+    _: u64,
+    _: u64,
+    _: u64,
+    _: bool,
+) -> io::Result<(Vec<u8>, crate::links::Kept)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+kernel_abi! {
+fn link_lend_file(
+    link: u64,
+    open: u64,
+    from: u64,
+    length: u64,
+    address: u64,
+    key: *const u64,
+    past: u64,
+) -> i64 {
+    // SAFETY: the kernel passes two words of its own, which it keeps until this returns.
+    let key = unsafe { key.cast::<[u64; 2]>().read() };
+    // EOPNOTSUPP: there is nobody to lend to.
+    let Some(links) = links() else { return -95 };
+    with_folders(|folders| {
+        let lent = |file: &_| lent_file(file, address, from, length, past != 0);
+        let made = || folders.with_file(open, lent).map_err(|why| why as i32);
+        let done = links.lend_kept(link, key, made);
+        done.map(|()| 0).map_err(|why| why as u32)
+    })
+}
+}
+
 kernel_abi! {
 fn link_shares_gone(cookies: *mut u64, capacity: u64) -> u64 {
     // SAFETY: the kernel passes room of its own that nothing else uses meanwhile.
