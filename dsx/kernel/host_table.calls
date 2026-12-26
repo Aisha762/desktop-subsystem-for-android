@@ -1089,3 +1089,7 @@ call spaces_gone(gone: words_out, capacity: u64) -> u64
 /// its compartment, which the kernel has it do as soon as it is through with its call. 0 when no thread of a
 /// guest process runs for the processor, or when nothing is in its way.
 call processor_run(processor: u64) -> u64
+/// 1 where what memory_empty takes is gone for every process that has the pages mapped as well, and each page
+/// takes memory again only once one of them touches it, as zeros: a host whose memory for the guest is a file
+/// (Linux). The kernel has pages that processes share read as zeros by it then, and writes none itself.
+value empties_for_all u64

@@ -88,7 +88,8 @@ int hosted_user_fault(unsigned long address, unsigned int access, bool own)
 				vma->vm_ops->map_pages;
 		current->thread.mapped = &mapped;
 		/* One of a call that names a range is none of a program that walks through its memory. */
-		walks = fresh && !current->thread.run && hosted_walk_begins(vma, address, &run);
+		walks = own && (access & HOSTED_ACCESS_WRITE) && !current->thread.run &&
+			hosted_page_none(mm, address) && hosted_walk_begins(vma, address, &run);
 		if (walks)
 			current->thread.run = &run;
 		fault = handle_mm_fault(vma, address, flags, NULL);

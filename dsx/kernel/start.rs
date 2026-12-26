@@ -4768,6 +4768,7 @@ fn run_from(
         timer_asks: time.shared().asks(),
         cleared_as_one: dsx_files::folder::CLEARED_AS_ONE,
         memory_tries: crate::fault::reports_are_long().into(),
+        empties_for_all: Pool::EMPTIES_FOR_ALL.into(),
     };
     let pages_of_files = Shown::new(memory.clone());
     SHOWN.store(

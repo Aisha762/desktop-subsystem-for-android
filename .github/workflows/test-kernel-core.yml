@@ -1156,6 +1156,11 @@ jobs:
             fr28_a_guest_program_on_linux_has_names_answered \
             fr28_a_guest_program_hears_at_once_that_who_answers_names_died
 
+      - name: Have a program write much new memory in order
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: bash ../.github/scripts/kernel/walks.sh "$DSX_KERNEL_OUT" "$RUNNER_TEMP/walks.txt" timeout 120 target/release/dsx-process-kernel
+
       # What a guest process holds while its program waits, as the host's /proc shows it: no
       # descriptor of the kernel's memory, and nothing it can write that says where its memory is.
       - name: Look at what a guest process holds
@@ -2583,6 +2588,13 @@ jobs:
           if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a page that was written is taken for one that holds nothing" >&2
             grep -a "hosted_marks" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+          # New pages that processes share come many at a time, and hold nothing that was there before.
+          if ! grep -a "hosted_shares: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "new pages to share are not zeros, or take memory before they are touched" >&2
+            grep -a "hosted_shares" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi

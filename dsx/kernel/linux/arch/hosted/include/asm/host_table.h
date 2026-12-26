@@ -1373,6 +1373,12 @@ struct hosted_host {
 	 * guest process runs for the processor, or when nothing is in its way.
 	 */
 	unsigned long (*processor_run)(unsigned long processor);
+	/*
+	 * 1 where what memory_empty takes is gone for every process that has the pages mapped as well, and each page
+	 * takes memory again only once one of them touches it, as zeros: a host whose memory for the guest is a file
+	 * (Linux). The kernel has pages that processes share read as zeros by it then, and writes none itself.
+	 */
+	unsigned long empties_for_all;
 };
 
 #endif

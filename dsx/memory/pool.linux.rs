@@ -142,6 +142,9 @@ unsafe impl Send for Section {}
 unsafe impl Sync for Section {}
 
 impl Section {
+    /// The pages are a file's, and a hole in it is one for whoever maps it.
+    pub(crate) const EMPTIES_FOR_ALL: bool = true;
+
     pub(crate) fn create(len: u64, room: u64, block: u64) -> Result<Self> {
         // A guest process is given a descriptor of its own, and may not change the length.
         let file = crate::fixed_file(c"pool", len, true)?;
