@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::fmt;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -2410,6 +2410,27 @@ fn file_read(open: u64, at: u64, bytes: *mut u8, length: u64) -> i64 {
         // SAFETY: the kernel passes room of its own that nothing else uses meanwhile.
         let read = folders.read(open, at, unsafe { room(bytes, length) })?;
         Ok(read as u64)
+    })
+}
+}
+
+/// A place that the host reads into, as the kernel has it (`struct hosted_part`).
+#[repr(C)]
+struct Part {
+    at: *mut u8,
+    length: u64,
+}
+
+kernel_abi! {
+fn file_read_parts(open: u64, at: u64, parts: *const Part, count: u64) -> i64 {
+    with_folders(|folders| {
+        // SAFETY: the kernel passes that many of its own and keeps them until this returns.
+        let parts = unsafe { std::slice::from_raw_parts(parts, count as usize) };
+        let mut parts: Vec<IoSliceMut<'_>> = (parts.iter())
+            // SAFETY: each is room of the kernel's own that nothing else uses meanwhile.
+            .map(|part| IoSliceMut::new(unsafe { room(part.at, part.length) }))
+            .collect();
+        Ok(folders.read_parts(open, at, &mut parts)? as u64)
     })
 }
 }
