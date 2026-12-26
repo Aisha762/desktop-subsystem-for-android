@@ -2139,10 +2139,12 @@ on early-init
     # HAL server domain carries. The power and composer HALs have only
     # binder_call(hal_power_server, servicemanager) and binder_call(hal_graphics_composer_server,
     # servicemanager), their own calls to servicemanager, which give servicemanager transfer and
-    # no call.
+    # no call. The radio HAL has wakelock_use(hal_telephony_server) in both (private/hal_telephony.te).
     CHANNEL_CALLBACK_BY_ANDROID = {
-        "16": {"platform_calls_back": {"hal_gnss_server", "hal_health_server", "hal_bluetooth_server"}},
-        "17": {"platform_calls_back": {"hal_gnss_server", "hal_health_server", "hal_bluetooth_server"}},
+        "16": {"platform_calls_back": {"hal_gnss_server", "hal_health_server", "hal_bluetooth_server",
+                                       "hal_telephony_server"}},
+        "17": {"platform_calls_back": {"hal_gnss_server", "hal_health_server", "hal_bluetooth_server",
+                                       "hal_telephony_server"}},
     }
 
     def test_fr3_fr26_pr4_servicemanager_may_tell_every_channel_hal_the_daemon_is_registered(self):
@@ -2175,6 +2177,9 @@ on early-init
         dsa_policy = re.sub(r";[^\n]*", "", "\n".join(
             path.read_text() for path in sorted((here / "sepolicy").glob("*.cil"))))
         def server_attribute(domain):
+            if domain == "hal_radio_default":
+                # vendor/hal_radio_default.te: hal_server_domain(hal_radio_default, hal_telephony).
+                return "hal_telephony_server"
             if domain.endswith("_default"):
                 return domain[:-len("_default")] + "_server"
             servers = [attribute for attribute, members in re.findall(
@@ -2236,7 +2241,7 @@ on early-init
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertNotIn("tell dsa-hwcomposer the daemon is registered", proc.stdout)
-            for program in ["dsa-power", "dsa-health", "dsa-gnss", "dsa-bluetooth"]:
+            for program in ["dsa-power", "dsa-health", "dsa-gnss", "dsa-radio", "dsa-bluetooth"]:
                 self.assertIn(f"does not let servicemanager tell {program} the daemon is registered", proc.stdout)
 
     def test_fr3_the_channel_service_is_labelled_without_vendor_service_contexts(self):
@@ -8825,12 +8830,89 @@ class CellularImageTests(unittest.TestCase):
     def test_fr62_only_the_hosts_word_lays_telephony_over_the_system(self):
         rc = (make_image.HERE / "dsa-cellular.rc").read_text()
         self.assertEqual(make_image.rc_sections(rc), [(
-            "on post-fs-data && property:ro.boot.dsa.cellular=on", make_image.CELLULAR_MOUNTS)])
+            "on post-fs-data && property:ro.boot.dsa.cellular=on",
+            make_image.CELLULAR_MOUNTS + ["enable vendor.dsa-radio"])])
         # Neither where the Google apps of a user are laid nor a partition's root.
         for mount in make_image.CELLULAR_MOUNTS[:2]:
             self.assertRegex(mount, r"^mount overlay overlay /system/(priv-)?app ")
         policy = make_image.CELLULAR_POLICY.read_text()
         self.assertIn("(allow init vendor_configs_file (file (mounton)))", policy)
+
+    # What each release says of the names the radio HAL's files use, read in AOSP at
+    # android16-release and android17-release: the vendor policy's radio HAL domain and its label
+    # (system/sepolicy/vendor/hal_radio_default.te), and the versions of the radio's interfaces the
+    # framework's compatibility matrix takes (hardware/interfaces/compatibility_matrices).
+    RADIO_BY_ANDROID = {
+        "16": {"domain": "hal_radio_default", "versions": (3, 4)},
+        "17": {"domain": "hal_radio_default", "versions": (3, 4)},
+    }
+
+    def with_radio_hal(self, root, arch, isa):
+        source = root / "target-files.zip"
+        with zipfile.ZipFile(source, "w") as archive:
+            for name, data in self.build(isa).items():
+                archive.writestr(name, data)
+            archive.writestr("VENDOR/etc/selinux/vendor_file_contexts",
+                             "/vendor/bin/sh u:object_r:vendor_shell_exec:s0\n")
+        for program in ("dsa-radio", "dsa-channeld"):
+            (root / program).write_bytes(b"\x7fELF " + program.encode())
+        modified = root / "modified.zip"
+        with patch.object(make_image, "COMPILED_ISA", isa):
+            make_image.modify(source, modified, arch=arch, channeld=root / "dsa-channeld",
+                              radio_hal=root / "dsa-radio")
+        with zipfile.ZipFile(modified) as archive:
+            return {name: archive.read(name) for name in archive.namelist()}
+
+    def test_fr62_the_radio_hal_runs_in_a_boot_with_a_sim_alone(self):
+        supported = json.loads((Path(make_image.__file__).parents[2] / "android-versions.json").read_text())
+        self.assertEqual(sorted(self.RADIO_BY_ANDROID), sorted(str(m) for m in supported["supported_majors"]),
+                         "give every supported Android release its case here")
+        for arch, isa in [("x86_64", "x86_64"), ("arm64", "arm64")]:
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                files = self.with_radio_hal(Path(tmp), arch, isa)
+                self.assertEqual(make_image.radio_problems(set(files), files.__getitem__), [])
+                self.assertEqual(self.problems(files, isa), [])
+                self.assertEqual(files["VENDOR/bin/hw/dsa-radio"], b"\x7fELF dsa-radio")
+                modes = files["META/vendor_filesystem_config.txt"].decode()
+                self.assertIn("vendor/bin/hw/dsa-radio 0 2000 755 capabilities=0x0", modes)
+                self.assertIn("vendor/etc/init/dsa-radio.rc 0 0 644 capabilities=0x0", modes)
+                self.assertIn("vendor/etc/vintf/manifest/dsa-radio.xml 0 0 644 capabilities=0x0", modes)
+                contexts = files["VENDOR/etc/selinux/vendor_file_contexts"].decode()
+                for case in self.RADIO_BY_ANDROID.values():
+                    self.assertIn(f"/vendor/bin/hw/dsa-radio u:object_r:{case['domain']}_exec:s0", contexts)
+                self.assertIn("(allow hal_telephony_server dsa_channeld (binder (call transfer)))",
+                              files["SYSTEM/etc/selinux/plat_sepolicy.cil"].decode())
+                # Started with the other HALs by every boot, it would hold memory with no SIM.
+                always = {**files, "VENDOR/etc/init/dsa-radio.rc":
+                          files["VENDOR/etc/init/dsa-radio.rc"].replace(b"    disabled\n", b"")}
+                self.assertTrue(any("without a SIM" in p
+                                    for p in make_image.radio_problems(set(always), always.__getitem__)))
+
+    def test_fr62_the_radio_hal_declares_what_it_serves(self):
+        folder = make_image.RADIO_DIR
+        manifest = (folder / "dsa-radio.xml").read_text()
+        self.assertEqual(sorted(make_image.vintf_instances(manifest.encode())), sorted(make_image.RADIO_INSTANCES))
+        build = (folder / "build.sh").read_text()
+        versions = {int(v) for v in re.findall(r"<version>([0-9]+)</version>", manifest)}
+        built = {int(v) for v in re.findall(r"android\.hardware\.\$package/([0-9]+)", build)}
+        self.assertEqual(versions, built)
+        for android, case in self.RADIO_BY_ANDROID.items():
+            for version in versions:
+                self.assertIn(version, case["versions"], f"Android {android} takes no version {version}")
+        packages = re.search(r"packages=\(([^)]*)\)", build).group(1).split()
+        served = (folder / "src/main.cpp").read_text()
+        for _, package, interface, instance in make_image.RADIO_INSTANCES:
+            self.assertIn(package.removeprefix("android.hardware."), packages)
+            part = package.removeprefix("android.hardware.radio.")
+            self.assertIn(f'"{part}.{interface}/{instance}"', served)
+
+    def test_fr62_the_radio_hal_needs_the_channel_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "target-files.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("SYSTEM/etc/selinux/plat_sepolicy.cil", "(type init)\n")
+            with self.assertRaises(ValueError):
+                make_image.modify(source, Path(tmp) / "modified.zip", radio_hal=Path(tmp) / "dsa-radio")
 
     def test_fr62_a_boot_with_a_sim_has_messages_and_neither_calls_nor_data(self):
         for bluetooth in (False, True):
