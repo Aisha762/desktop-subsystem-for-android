@@ -21,6 +21,7 @@ use crate::alarms::{self, Alarm};
 use crate::answers::{Answers, Question};
 use crate::debug::{self, Ask, Words};
 use crate::errands::PAGES_LEN;
+use crate::handover::{begin as begin_with, pair_that_ends};
 use crate::hands::{Given, Leader, LeaderToBe, Mapper, RUNS_MOST};
 use crate::layout::{Layout, NO_SEQUENCES, PAGE, THREAD_PAGES};
 use crate::priority::Level;
@@ -36,11 +37,10 @@ use dsx_syscall::trap::{self, Waiting};
 use dsx_syscall::{Channel, Request};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Result, Write};
+use std::io::{Error, ErrorKind, Result};
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut, Range};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{fence, AtomicBool, AtomicU8, Ordering};
@@ -75,8 +75,9 @@ pub const POOL: RawFd = 13;
 pub const EMPTY: RawFd = 14;
 /// How many there are.
 const HANDED: usize = 12;
-/// The first number behind them.
-pub const HANDED_END: RawFd = 3 + HANDED as RawFd;
+/// The first of their numbers, behind its input, output and error, and the first number behind them.
+pub const HANDED_FROM: RawFd = 3;
+pub const HANDED_END: RawFd = HANDED_FROM + HANDED as RawFd;
 
 /// What a [`Start`] carries on Linux, where the handles are these fixed descriptors, and the queue of
 /// changes stays with the kernel's process.
@@ -624,45 +625,27 @@ impl Guest {
             (bell.as_raw_fd(), BELL),
             (places.file().as_raw_fd(), CHANNELS),
         ];
+        // All of it waits in the socket that is its input before the process is there.
+        let (ours, input) = pair_that_ends()?;
+        let mut numbered = handed;
+        numbered.sort_unstable_by_key(|&(_, number)| number);
+        debug_assert!(numbered.iter().map(|it| it.1).eq(HANDED_FROM..HANDED_END));
+        let files = numbered.map(|(file, _)| file);
+        begin_with(&ours, start.to_line().as_bytes(), &files)?;
         let mut command = Command::new(program);
-        command.stdin(Stdio::piped());
+        command.stdin(Stdio::from(input));
         let (name, value) = NO_SEQUENCES;
         command.env(name, value);
         command.envs(crate::crash::for_guests());
-        // SAFETY: only calls the host's C library allows between fork and exec.
-        unsafe {
-            command.pre_exec(move || {
-                // The process ends with the kernel's: it runs nothing of a guest it could go on
-                // with alone.
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(Error::last_os_error());
-                }
-                crate::registers::before_program()?;
-                // Out of the way of the numbers they go to first, then where they go, without
-                // the flag that closes them in the program.
-                let mut high = [0; HANDED];
-                for (index, &(fd, _)) in handed.iter().enumerate() {
-                    high[index] = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 64);
-                    if high[index] < 0 {
-                        return Err(Error::last_os_error());
-                    }
-                }
-                for (fd, (_, number)) in high.into_iter().zip(handed) {
-                    if libc::dup2(fd, number) < 0 {
-                        return Err(Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
+        crate::registers::before_program()?;
+        // Nothing of this process's runs in the new one before its program. So the host need not copy
+        // this process's memory map for it, while whose every change waits, nor each page that is written
+        // here meanwhile: the two share it until the program is there.
         let mut child = command.spawn()?;
-        // The pipes end with the process: no other has the ends that it writes.
-        drop((image, leaders, mappers, empty));
+        // What was made for the process ends with it: no other has the ends that it writes.
+        drop((ours, command, image, leaders, mappers, empty));
         let pid = child.id() as libc::pid_t;
         let ready = Peer::of(&child).and_then(|peer| {
-            let mut input =
-                (child.stdin.take()).ok_or_else(|| Error::other("the new process has no input"))?;
-            input.write_all(start.to_line().as_bytes())?;
             let room = Room::new(start.own_at + layout.room, pool.len());
             let peer = Arc::new(peer);
             let mut space = AddressSpace::new(mapper.calls(&peer), room)?;
@@ -672,7 +655,6 @@ impl Guest {
         let (peer, space, room) = match ready {
             Ok(ready) => ready,
             Err(error) => {
-                // A process that was not told what it is has nothing to run.
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);

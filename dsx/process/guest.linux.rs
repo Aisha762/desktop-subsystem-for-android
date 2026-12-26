@@ -38,8 +38,11 @@ mod hop;
 use super::{live, Failure, FAILED};
 use crate::clock::HostClock;
 use crate::errands::{self, PAGES_LEN};
+use crate::handover;
 use crate::hands;
-use crate::kernel::{BELL, DESCRIPTORS, HANDED_END, KEPT_END, LEADER, MAPPER, PROGRAM};
+use crate::kernel::{
+    BELL, DESCRIPTORS, HANDED_END, HANDED_FROM, KEPT_END, LEADER, MAPPER, PROGRAM,
+};
 use crate::layout::{
     self, Layout, CLOCK, HEAP, NO_SEQUENCES, PAGE, STACK, THREAD_CHANNEL, THREAD_PAGES,
     THREAD_SIGNAL_STACK,
@@ -221,16 +224,23 @@ fn fail(what: &str) -> ! {
 }
 
 /// The whole life of a guest process's host process: placing itself, as the host started it with
-/// the start line on `input`, or running, as its placed copy. Or that of the process beside it
-/// that asks the host for it ([`crate::answers`]).
-pub fn main(input: impl BufRead) -> i32 {
+/// the start line in the socket that is its input, or running, as its placed copy. Or that of the process
+/// beside it that asks the host for it ([`crate::answers`]).
+pub fn main(_input: impl BufRead) -> i32 {
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();
     if first.as_deref() == Some(OsStr::new(crate::answers::ANSWERS)) {
         return crate::answers::run();
     }
     if first.as_deref() != Some(OsStr::new(PLACED)) {
-        return live(input, place);
+        // One that is started by hand has no such socket, and hears so of a line that says nothing.
+        let line = match begun() {
+            Ok(Some(line)) => line,
+            // Its kernel's process is gone.
+            Ok(None) => return 0,
+            Err(_) => Vec::new(),
+        };
+        return live(line.as_slice(), place);
     }
     let line = arguments.next().unwrap_or_default();
     let Some(start) = Start::from_line(&line.to_string_lossy()) else {
@@ -240,6 +250,18 @@ pub fn main(input: impl BufRead) -> i32 {
         Ok(never) => match never {},
         Err(error) => fail(&error.to_string()),
     }
+}
+
+/// What the kernel's process left for this one in the socket it has as its input: its start line, and its
+/// files, which are at their numbers from here on. `None` when that process has ended.
+fn begun() -> Result<Option<Vec<u8>>> {
+    if !handover::ends_with_maker(libc::STDIN_FILENO)? {
+        return Ok(None);
+    }
+    let (line, files) = handover::begun(libc::STDIN_FILENO)?;
+    // SAFETY: nothing of this process has a descriptor of its own yet.
+    unsafe { handover::put_from(HANDED_FROM, files)? };
+    Ok(Some(line))
 }
 
 /// What the program's ELF headers say.
