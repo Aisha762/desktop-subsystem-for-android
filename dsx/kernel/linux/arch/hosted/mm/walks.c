@@ -26,7 +26,9 @@
  *
  * Memory that a program maps to share with its children (MAP_SHARED and MAP_ANONYMOUS) goes the same way. Its
  * pages are the kernel's and not one process's, so they are put into the memory's own cache of pages, where
- * each process that maps it finds the same page. Such a page goes back only when nobody else has it mapped.
+ * each process that maps it finds the same page. One that holds zeros goes back whoever has it mapped, since
+ * another touch brings it anew. It goes also when the process that brought it unmaps the memory or ends, as
+ * nobody else knows then which pages came unasked.
  * What was made to be shared by a descriptor (memfd_create()) comes page by page: others can ask which pages
  * such a file has, and have it when this process and its walks are gone.
  *
@@ -58,6 +60,7 @@
 #include <asm/own.h>
 #include <asm/processor.h>
 #include <asm/state.h>
+#include <asm/tlb.h>
 #include <asm/tlbflush.h>
 #include <asm/walks.h>
 
@@ -346,6 +349,68 @@ static unsigned long give_back_shared(struct vm_area_struct *vma, unsigned long 
 	return count;
 }
 
+/* Whether a driver of the host's may write to one of those pages where this kernel does not know of it. */
+static bool device_may_write(struct address_space *mapping, pgoff_t from, unsigned long pages)
+{
+	struct vm_area_struct *vma;
+	bool may = false;
+
+	i_mmap_lock_read(mapping);
+	vma_interval_tree_foreach(vma, &mapping->i_mmap, from, from + pages - 1)
+		may |= READ_ONCE(vma->vm_mm->context.device_holds);
+	i_mmap_unlock_read(mapping);
+	return may;
+}
+
+/*
+ * Gives back those of the `pages` pages of shared memory from number `from` on that hold only zeros, whoever
+ * has them mapped: the others bring a new one when they touch it again. A page that the program of another
+ * process has locked in memory stays. With `drain` those count too that the lists of another processor hold.
+ */
+static unsigned long give_back_left(struct address_space *mapping, pgoff_t from, unsigned long pages,
+				    bool drain)
+{
+	unsigned long at = 0, count = 0;
+
+	if (device_may_write(mapping, from, pages))
+		return 0;
+	while (at < pages) {
+		struct folio *folio = filemap_lock_folio(mapping, from + at);
+
+		if (IS_ERR(folio)) {
+			at++;
+			continue;
+		}
+		if (drain && !folio_test_lru(folio)) {
+			folio_unlock(folio);
+			folio_put(folio);
+			lru_add_drain_all();
+			drain = false;
+			continue;
+		}
+		at++;
+		if (!folio_test_large(folio) && !hosted_page_elsewhere(folio_address(folio)) &&
+		    !memchr_inv(folio_address(folio), 0, PAGE_SIZE)) {
+			if (folio_mapped(folio))
+				try_to_unmap(folio, 0);
+			/* Nobody can map it while it is locked, and nobody writes to it by its address now. */
+			smp_mb();
+			/* One count is the memory's own, and one this one's. */
+			if (!folio_mapped(folio) && folio_ref_count(folio) == 2 &&
+			    !memchr_inv(folio_address(folio), 0, PAGE_SIZE)) {
+				truncate_inode_folio(mapping, folio);
+				count++;
+			}
+		}
+		folio_unlock(folio);
+		folio_put(folio);
+		cond_resched();
+	}
+	if (count)
+		shmem_uncharge(mapping->host, count);
+	return count;
+}
+
 /* Gives back what of `tail` was never used. With the lock of the address space, for reading. */
 static void give_back(struct mm_struct *mm, struct tail tail)
 {
@@ -370,9 +435,11 @@ static void give_back(struct mm_struct *mm, struct tail tail)
 		}
 		next = min(next, vma->vm_end);
 		/* Something else may be there by now. */
-		if (can_be_walked(vma) && is_shared(vma))
+		if (can_be_walked(vma) && is_shared(vma)) {
 			went += give_back_shared(vma, at, next);
-		else if (can_be_walked(vma) && vma->anon_vma)
+			went += give_back_left(vma->vm_file->f_mapping, linear_page_index(vma, at),
+					       (next - at) >> PAGE_SHIFT, false);
+		} else if (can_be_walked(vma) && vma->anon_vma)
 			went += give_back_in(vma, at, next, bytes);
 		cond_resched();
 	}
@@ -609,6 +676,106 @@ static void let_go(struct mm_struct *mm)
 		give_back(mm, tail);
 	}
 	mmap_read_unlock(mm);
+}
+
+/* Pages of shared memory that a process brought and lets go of without having used them. */
+struct left {
+	struct address_space *mapping;
+	pgoff_t from;
+	unsigned long pages;
+};
+
+/*
+ * The process of `vma` lets go of what is there from `start` to `end`: adds to the `count` parts in `left`
+ * what its walks brought there and nobody touched yet, as far as is known. How many there are then.
+ */
+static unsigned int leaves(struct vm_area_struct *vma, unsigned long start, unsigned long end,
+			   struct left *left, unsigned int count)
+{
+	struct hosted_walks *walks = READ_ONCE(vma->vm_mm->context.walks);
+	unsigned int at;
+
+	/* With nobody else who has it, the memory itself goes. */
+	if (!walks || !is_shared(vma) || file_count(vma->vm_file) < 2)
+		return count;
+	start = max(start, vma->vm_start);
+	end = min(end, vma->vm_end);
+	spin_lock(&walks->lock);
+	for (at = HOSTED_WALKS_YOUNG; at < ARRAY_SIZE(walks->walks) && count < HOSTED_WALKS_GROWN; at++) {
+		struct hosted_walk *walk = &walks->walks[at];
+		unsigned long from = max(walk->unused, start), to = min(walk->next, end);
+
+		if (from >= to)
+			continue;
+		left[count++] = (struct left){
+			.mapping = vma->vm_file->f_mapping,
+			.from = linear_page_index(vma, from),
+			.pages = (to - from) >> PAGE_SHIFT,
+		};
+	}
+	spin_unlock(&walks->lock);
+	return count;
+}
+
+/* They are out of the process's tables: once it has none of them, those that nobody used go. */
+static void left_behind(struct mmu_gather *tlb, const struct left *left, unsigned int count)
+{
+	unsigned int at;
+
+	if (!count)
+		return;
+	tlb_flush_mmu(tlb);
+	for (at = 0; at < count; at++)
+		atomic_long_add(give_back_left(left[at].mapping, left[at].from, left[at].pages, true),
+				&given_back);
+}
+
+/*
+ * A process unmaps memory or ends, and one gives back what is in a part of its memory (MADV_DONTNEED). The
+ * files of the mappings are there until these return. The linker sends every caller here (--wrap in the
+ * Makefile).
+ */
+void __real_unmap_vmas(struct mmu_gather *tlb, struct ma_state *mas, struct vm_area_struct *vma,
+		       unsigned long start, unsigned long end, unsigned long tree_end, bool locked);
+void __wrap_unmap_vmas(struct mmu_gather *tlb, struct ma_state *mas, struct vm_area_struct *vma,
+		       unsigned long start, unsigned long end, unsigned long tree_end, bool locked);
+
+void __wrap_unmap_vmas(struct mmu_gather *tlb, struct ma_state *mas, struct vm_area_struct *vma,
+		       unsigned long start, unsigned long end, unsigned long tree_end, bool locked)
+{
+	struct left left[HOSTED_WALKS_GROWN];
+	unsigned int count = 0;
+
+	if (READ_ONCE(tlb->mm->context.walks)) {
+		/* The same way as the kernel's own, which goes it after this. */
+		struct ma_state look = *mas;
+		struct vm_area_struct *one = vma;
+
+		do {
+			count = leaves(one, start, end, left, count);
+			one = mas_find(&look, tree_end - 1);
+		} while (one && !xa_is_zero(one));
+	}
+	__real_unmap_vmas(tlb, mas, vma, start, end, tree_end, locked);
+	left_behind(tlb, left, count);
+}
+
+void __real_zap_page_range_single_batched(struct mmu_gather *tlb, struct vm_area_struct *vma,
+					  unsigned long address, unsigned long size,
+					  struct zap_details *details);
+void __wrap_zap_page_range_single_batched(struct mmu_gather *tlb, struct vm_area_struct *vma,
+					  unsigned long address, unsigned long size,
+					  struct zap_details *details);
+
+void __wrap_zap_page_range_single_batched(struct mmu_gather *tlb, struct vm_area_struct *vma,
+					  unsigned long address, unsigned long size,
+					  struct zap_details *details)
+{
+	struct left left[HOSTED_WALKS_GROWN];
+	unsigned int count = leaves(vma, address, address + size, left, 0);
+
+	__real_zap_page_range_single_batched(tlb, vma, address, size, details);
+	left_behind(tlb, left, count);
 }
 
 /* How many pages of its walks the process of `mm` may not have used, at most. */

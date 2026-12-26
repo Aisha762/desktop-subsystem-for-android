@@ -604,8 +604,8 @@ static void shared(void)
 		call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 	has(pages, used + 9, used + 10, 1, "a maker does not see what its child wrote");
 	in_front(0);
-	/* What the child touched stays, and so do those around it, up to 64 KiB, that it had mapped with that. */
-	until_gone(pages + (used + 32) * PAGE, all - used - 32, "shared memory that nobody used did not go back");
+	/* What the child wrote stays. What it only looked at goes. */
+	until_gone(pages + (used + 10) * PAGE, all - used - 10, "shared memory that nobody used did not go back");
 	in_front(1);
 	writes(pages, used + 40, used + 41);
 	*turn = 2;
@@ -643,6 +643,72 @@ static void shared(void)
 	say("walks: of 16 MiB of shared memory in order at most ");
 	say_number(unused * 4);
 	say(" KiB were there before they were used\n");
+}
+
+/*
+ * A process that brought shared memory in runs lets go of it, or ends, and another one has it still. What
+ * nobody wrote takes no memory from then on, also where the other one looked at it. mincore() says that on
+ * every host: by the memory's own pages, or by what a Linux host has given memory to.
+ */
+static void leaves_shared(void)
+{
+	static const char what[] = "shared memory that nobody used stayed as who brought it left";
+	word all = 16 * MIB / PAGE, way;
+
+	for (way = 0; way < 3; way++) {
+		volatile word *turn = (volatile word *)map_both(1);
+		char *pages = map_both(all);
+		int status = -1;
+		word used, since;
+		long made = must(call(CLONE, SIGCHLD, 0, 0, 0, 0, 0), "no child");
+
+		if (!made) {
+			used = all / 2 + 1;
+			writes(pages, 0, used);
+			while (there(pages, all) < used + 64)
+				if (used++ < all / 2 + 300)
+					writes(pages, used - 1, used);
+				else
+					fail("a child's walk through shared memory brought too little");
+			turn[1] = used;
+			turn[0] = 1;
+			while (turn[0] != 2)
+				call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+			if (way == 1)
+				unmap(pages, all);
+			else if (way == 2)
+				must(call(MADVISE, (long)pages, (long)(all * PAGE), NOT_NEEDED, 0, 0, 0), "madvise");
+			if (way) {
+				turn[0] = 3;
+				while (turn[0] != 4)
+					call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+			}
+			end(0);
+		}
+		while (turn[0] != 1)
+			call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+		used = turn[1];
+		has(pages, used + 20, used + 24, 0, "a page that a child's walk brought is not zeros");
+		turn[0] = 2;
+		if (way)
+			while (turn[0] != 3)
+				call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+		else if (call(WAIT, made, (long)&status, 0, 0, 0, 0) != made || status)
+			fail("a child that brought shared memory");
+		for (since = now(); in_memory(pages + used * PAGE, 512); call(SCHED_YIELD, 0, 0, 0, 0, 0, 0))
+			if (now() - since > REST_TAKES) {
+				say_number(in_memory(pages + used * PAGE, 512));
+				say(" pages are left\n");
+				fail(what);
+			}
+		has(pages, 0, used, 1, "what a child wrote went with it");
+		has(pages, used, used + 64, 0, "what went is not zeros");
+		turn[0] = 4;
+		if (way && (call(WAIT, made, (long)&status, 0, 0, 0, 0) != made || status))
+			fail("a child that let go of shared memory");
+		unmap(pages, all);
+		unmap((char *)turn, 1);
+	}
 }
 
 /* The kernel writes much for a call, in many small parts, and reads it again out of the runs. */
@@ -720,6 +786,7 @@ void begin(void)
 	forks();
 	parts();
 	shared();
+	leaves_shared();
 	reads_a_file();
 	rests();
 	say("walks: memory that came in runs is as any other, after ");
