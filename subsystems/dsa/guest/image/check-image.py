@@ -658,6 +658,9 @@ with zipfile.ZipFile(image / "signed-target_files.zip") as z:
         if f"VENDOR/apex/{apex}.apex" in names:
             problems.append(f"{apex} is still in the image and would serve the GNSS HAL too")
 
+    # DSA's radio HAL, which only a boot with the computer's SIM starts.
+    problems += make_image.radio_problems(names, z.read)
+
     # DSA's Bluetooth HAL: without it apps see no Bluetooth adapter. It is a lazy service, which
     # runs only while Android's stack has the adapter on; started at boot, it would hold memory
     # while no app uses Bluetooth.
