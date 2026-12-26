@@ -556,6 +556,14 @@ static bool thread_begins(struct thread_struct *thread)
 	}
 }
 
+/* Says why a thread that the host made cannot run, but for one whose task is to end anyway. */
+static bool not_opened(const char *why)
+{
+	if (!fatal_signal_pending(current))
+		pr_err("hosted: %s[%d]: %s\n", current->comm, task_pid_nr(current), why);
+	return false;
+}
+
 /*
  * Has the host run a thread for the task. A process it cannot start for want of memory is started
  * once the kernel made room; one it cannot start with memory there is not.
@@ -578,8 +586,11 @@ static bool open_thread(struct thread_struct *thread)
 			thread->guest_mm = current->mm;
 			hosted_space_need(thread->guest_mm);
 			hosted_door_open();
-			return hosted_host_thread_pages(&begins) &&
-			       (!begins || thread_begins(thread)) && take_extended(thread);
+			if (!hosted_host_thread_pages(&begins))
+				return not_opened("there are no addresses for its pages");
+			if (begins && !thread_begins(thread))
+				return not_opened("it did not begin");
+			return take_extended(thread) || not_opened("it has not taken its registers");
 		}
 		while (hosted_room(length) != HOSTED_ROOM_THERE) {
 			again = false;
