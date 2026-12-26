@@ -306,7 +306,8 @@ impl Looked {
                 Ok(true)
             }
             Err(error) if error.raw_os_error() == Some(libc::ENOMEM) => {
-                // Some of it may be.
+                // Some of it may be. To undo it takes no mapping more than there were before, which
+                // the limit let be.
                 outside.forget(at, len).map_err(ended)?;
                 self.pages.cut(at, len / PAGE);
                 Ok(false)
