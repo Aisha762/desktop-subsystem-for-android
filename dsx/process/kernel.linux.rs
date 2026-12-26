@@ -196,6 +196,8 @@ pub struct Guest {
     channels: Arc<Mutex<Vec<Weak<Channel>>>>,
     /// The kernel lets go of the process: its end is no news.
     let_go: Arc<AtomicBool>,
+    /// Its end was said, or was asked for.
+    said: Arc<AtomicBool>,
     parting: Arc<Parting>,
     /// Those the kernel has set on what the process runs, by whose they are ([`Guest::alarm`]).
     alarms: Mutex<BTreeMap<u64, Alarm>>,
@@ -211,6 +213,11 @@ type Kept = Arc<Mutex<Option<Vec<Box<dyn Send + Sync>>>>>;
 fn let_go_of(kept: &Kept) {
     let gone = locked(kept).take();
     drop(gone);
+}
+
+/// The process `pid` ended, which nobody had it do.
+fn say_ended(pid: libc::pid_t, status: std::process::ExitStatus) {
+    eprintln!("the host process {pid} of a guest process ended by itself: {status}");
 }
 
 /// The process runs.
@@ -711,6 +718,8 @@ impl Guest {
         })?;
         let let_go = Arc::new(AtomicBool::new(false));
         let (ended, watched, expected) = (child.clone(), channels.clone(), let_go.clone());
+        let said = Arc::new(AtomicBool::new(false));
+        let heard = said.clone();
         let (parted, its_memory) = (parting.clone(), memory.clone());
         let kept: Kept = Arc::new(Mutex::new(Some(Vec::new())));
         let left = kept.clone();
@@ -719,10 +728,8 @@ impl Guest {
             // only say that it was killed: how the host's ended is said here, and what it said last.
             let alone = !expected.load(Ordering::Acquire) && parted.runs();
             if let Ok(Some(status)) = locked(&ended).try_wait() {
-                if alone {
-                    eprintln!(
-                        "the host process {pid} of a guest process ended by itself: {status}"
-                    );
+                if alone && !heard.swap(true, Ordering::AcqRel) {
+                    say_ended(pid, status);
                 }
             }
             its_memory.gone.store(true, Ordering::Release);
@@ -765,6 +772,7 @@ impl Guest {
             started: Arc::default(),
             channels,
             let_go,
+            said,
             parting,
             alarms: Mutex::default(),
             _bell: bell,
@@ -1082,10 +1090,16 @@ impl Guest {
 impl Drop for Guest {
     fn drop(&mut self) {
         // The kernel lets go of the process: it ends here, whatever its threads are doing.
-        self.let_go.store(true, Ordering::Release);
+        let expected = self.let_go.swap(true, Ordering::AcqRel) || !self.parting.runs();
         crate::stops::forget(self.pid);
         {
             let mut child = locked(&self.child);
+            // The kernel may let go of one that ended before anybody heard of its end.
+            if let Ok(Some(status)) = child.try_wait() {
+                if !expected && !self.said.swap(true, Ordering::AcqRel) {
+                    say_ended(self.pid, status);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1223,15 +1237,18 @@ impl crate::guests::Process for Guest {
     }
 
     fn end(&self, why: &str) {
+        self.said.store(true, Ordering::Release);
         super::end(&self.child, why)
     }
 
     fn leave(&self) {
+        self.said.store(true, Ordering::Release);
         // The kernel's code runs in its own process alone: nothing of its work is in this one.
         super::over(&self.child)
     }
 
     fn end_now(&self) {
+        self.said.store(true, Ordering::Release);
         // Nobody goes on with what a thread of it was at: that is none of the kernel's work here.
         super::over(&self.child)
     }
