@@ -166,6 +166,14 @@ if [[ -n "${DSX_KERNEL_TEST_INIT:-}" ]]; then
     mkdir -p "$out/test-init"
     "clang$suffix" --target=${guest_target:-$target} -nostdlib -static -fuse-ld=lld \
         -o "$out/test-init/init" "$program"
+    if [[ "$program" == "$here/tests/init.S" ]]; then
+        # The same up to where it has a program run in new processes, and no further: as often as it does,
+        # and many times as often (disk.sh, .github/scripts/kernel/again.sh).
+        for runs in 50 4000; do
+            "clang$suffix" --target=$target -DONLY_RUNS=$runs -nostdlib -static -fuse-ld=lld \
+                -o "$out/test-init/init-$runs" "$program"
+        done
+    fi
     # The programs in C have no library. For arm64 the compiler would call one for what is atomic.
     alone=(--target=${guest_target:-$target} -O2 -ffreestanding -fno-stack-protector -nostdlib -static -fuse-ld=lld)
     [[ "${guest_target:-$target}" != aarch64-* ]] || alone+=(-mno-outline-atomics)

@@ -175,6 +175,8 @@ jobs:
             .scratch/kernel-core/out/vmlinux
             .scratch/kernel-core/out/disk.erofs
             .scratch/kernel-core/out/first.cpio
+            .scratch/kernel-core/out/first-50.cpio
+            .scratch/kernel-core/out/first-4000.cpio
             .scratch/kernel-core/out/data.img
             .scratch/kernel-core/out/data.cut
             .scratch/kernel-core/out/data.longer
@@ -2034,7 +2036,7 @@ jobs:
     name: Start thousands of children one after another (windows, x64)
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -2060,7 +2062,20 @@ jobs:
           name: core-kernel-image
           path: .scratch/kernel-core/out
 
+      # The build of the whole run of the first program, which counts nothing: one that counts takes
+      # other times, and may hide what goes wrong.
+      - name: Begin the kernel's first program again and again
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          cargo build -q -p dsx-process --bins --example lose --example echo
+          bash ../.github/scripts/kernel/again.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/again" 60 target/debug
+
+      # Last, as these are other builds of the kernel's program and its guest processes' than the ones
+      # above.
       - name: Start thousands of children one after another
+        if: ${{ !cancelled() }}
         working-directory: dsx
         run: |
           cargo build -q -p dsx-process --bins --features settle-dump
