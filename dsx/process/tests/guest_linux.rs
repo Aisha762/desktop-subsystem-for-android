@@ -2191,6 +2191,88 @@ fn while_runs(name: &str, program: &[u8], options: &[&str], look: impl FnOnce(u3
     }
 }
 
+/// How often the programs of [`changes_program`] change their memory.
+const CHANGES: u32 = 1000;
+
+/// A program that makes `once` [`CHANGES`] times, with a thread beside it that sleeps if `beside`, says
+/// [`LOOK`] and sleeps. A page of its own is at [`CHANGED`] before, and nothing behind that.
+fn changes_program(once: &Steps, beside: bool) -> Vec<u8> {
+    // CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
+    const THREAD: u64 = 0x1_0f00;
+    let mut data = LOOK.to_vec();
+    data.resize(data.len().next_multiple_of(8), 0);
+    let long = BASE + HEADERS + data.len() as u64;
+    data.extend(600u64.to_le_bytes());
+    data.extend(0u64.to_le_bytes());
+    let mut steps = Steps::default();
+    steps.call(number::MMAP, &[CHANGED, 4096, 3, 0x32, u64::MAX, 0]);
+    steps.expect(CHANGED, 20);
+    steps.write(CHANGED, 1);
+    if beside {
+        let mut sleeps = Steps::default();
+        sleeps.call(libc::SYS_nanosleep as u64, &[long, 0]);
+        steps.call(number::CLONE, &[THREAD, 0, 0, 0, 0]);
+        steps.branch(0, true, &sleeps);
+    }
+    steps.times(CHANGES, once);
+    steps.call(number::WRITE, &[1, BASE + HEADERS, LOOK.len() as u64]);
+    steps.expect(LOOK.len() as u64, 21);
+    steps.call(libc::SYS_nanosleep as u64, &[long, 0]);
+    steps.call(number::EXIT_GROUP, &[STATUS.into()]);
+    let entry = data.len() as u64;
+    data.extend(steps.0);
+    elf(&data, entry)
+}
+const CHANGED: u64 = 0x1000_0000;
+
+/// How often each thread of the process `pid` slept until something woke it, from the first made on: the one
+/// that has its descriptors, the one that changes its memory, then the guest's.
+fn slept(pid: u32) -> Vec<u32> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    let mut threads: Vec<u32> = tasks
+        .map(|it| it.unwrap().file_name().to_string_lossy().parse().unwrap())
+        .collect();
+    threads.sort_unstable();
+    let of = |thread: u32| -> u32 {
+        let says = std::fs::read_to_string(format!("/proc/{pid}/task/{thread}/status")).unwrap();
+        let line = says
+            .lines()
+            .find_map(|it| it.strip_prefix("voluntary_ctxt_switches:"));
+        line.unwrap().trim().parse().unwrap()
+    };
+    threads.into_iter().map(of).collect()
+}
+
+/// A program with one thread that maps, writes and unmaps a page, or changes what it may do with one, has
+/// nobody else of its process take a turn on a processor for that. What it takes with a thread beside it
+/// is said.
+#[test]
+#[ignore = "needs a kernel image and a static host process (DSX_TEST_KERNEL_IMAGE, DSX_TEST_PROCESS_KERNEL)"]
+fn nfr1_a_change_of_memory_wakes_no_other_thread() {
+    let lets = dsx_memory::outside::offer().map(|it| it.protects());
+    println!("this host lets a process's memory be changed from outside: {lets:?}");
+    let next = CHANGED + 4096;
+    let mut comes = Steps::default();
+    comes.call(number::MMAP, &[next, 4096, 3, 0x32, u64::MAX, 0]);
+    comes.write(next, 1);
+    comes.call(number::MUNMAP, &[next, 4096]);
+    let mut rights = Steps::default();
+    rights.call(number::MPROTECT, &[CHANGED, 4096, 1]);
+    rights.call(number::MPROTECT, &[CHANGED, 4096, 3]);
+    rights.write(CHANGED, 1);
+    for (what, once) in [("mapped and unmapped", &comes), ("rights", &rights)] {
+        for beside in [false, true] {
+            while_runs("guest-wakes", &changes_program(once, beside), &[], |pid| {
+                let slept = slept(pid);
+                println!("nfr1: {what}, {CHANGES} times, a thread beside: {beside}: {slept:?}");
+                if lets.as_ref().is_ok_and(|protects| *protects) && !beside {
+                    assert!(slept[1] < CHANGES / 4, "{what}: {slept:?}");
+                }
+            });
+        }
+    }
+}
+
 /// What is looked at is the descriptors and the mappings a guest process has while its program
 /// waits, not what a program could do to get others.
 #[test]
