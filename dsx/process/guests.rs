@@ -4301,6 +4301,7 @@ impl<H: Host> Space<H> {
             Change::Map { guest, pages, .. }
             | Change::MapFile { guest, pages, .. }
             | Change::MapOwn { guest, pages, .. }
+            | Change::Noted { guest, pages, .. }
             | Change::Unmap { guest, pages }
             | Change::ReadOnly { guest, pages }
             | Change::Bring { guest, pages, .. }
@@ -4308,6 +4309,8 @@ impl<H: Host> Space<H> {
                 // The process may write the records on some hosts: any number may be there.
                 guest < to && from < guest.saturating_add(pages.saturating_mul(PAGE))
             }
+            // The process says that there is room where the page is.
+            Change::Whole { guest, .. } => (from..to).contains(&guest),
             // Where the page is that goes is not said.
             Change::Drop { .. } | Change::Copy { .. } => true,
             Change::Give { .. } | Change::Take { .. } => false,

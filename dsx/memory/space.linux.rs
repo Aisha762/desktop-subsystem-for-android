@@ -381,10 +381,12 @@ impl AddressSpace {
             Change::Map { guest, pages, .. }
             | Change::MapFile { guest, pages, .. }
             | Change::MapOwn { guest, pages, .. }
+            | Change::Noted { guest, pages, .. }
             | Change::Unmap { guest, pages }
             | Change::ReadOnly { guest, pages }
             | Change::Bring { guest, pages, .. }
             | Change::Home { guest, pages, .. } => (guest, pages),
+            Change::Whole { guest, .. } => (guest, 1),
             Change::Drop { .. }
             | Change::Copy { .. }
             | Change::Give { .. }
