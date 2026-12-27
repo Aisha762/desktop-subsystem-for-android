@@ -3122,6 +3122,8 @@ fn kernel_unmap(address: u64, pages: u64) {
 kernel_abi! {
 fn kernel_own(address: u64, length: u64) -> u64 {
     own_memory(address, length, |window, at, len| {
+        #[cfg(all(windows, feature = "counts"))]
+        crate::pressure::trial::records_are(window, at, len);
         note_refusal(window.own(at, len))
     })
 }
@@ -3161,6 +3163,8 @@ fn kernel_free(address: u64, length: u64) -> u64 {
         if let (Some(spaces), false) = (spaces(), gone.is_empty()) {
             spaces.pieces_gone(&gone);
         }
+        #[cfg(all(windows, feature = "counts"))]
+        crate::pressure::trial::given_back(address, length);
         Ok(())
     };
     #[cfg(not(any(windows, target_os = "macos")))]

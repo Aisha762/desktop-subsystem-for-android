@@ -2500,6 +2500,18 @@ jobs:
           cat "$RUNNER_TEMP/stale.txt"
           { echo '```'; cat "$RUNNER_TEMP/stale.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      # What a page that was given back reads as, once its memory was taken for something else. The kernel
+      # takes that for what it was last, or zeros. What is found is said and fails nothing here.
+      - name: See what a page reads as that was given back
+        timeout-minutes: 10
+        continue-on-error: true
+        working-directory: dsx
+        run: |
+          cargo build -q --release -p dsx-memory --example older
+          timeout 500 target/release/examples/older.exe fill > "$RUNNER_TEMP/older.txt" 2>&1 || echo "it ended with $?" >> "$RUNNER_TEMP/older.txt"
+          cat "$RUNNER_TEMP/older.txt"
+          { echo '```'; cat "$RUNNER_TEMP/older.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       # The build of the whole run of the first program, which counts nothing: one that counts takes
       # other times, and may hide what goes wrong.
       - name: Begin the kernel's first program again and again
@@ -2520,6 +2532,40 @@ jobs:
         run: |
           cargo build -q -p dsx-process --bins --features settle-dump
           bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 8 target/debug
+
+      # What the kernel gives back when the computer's memory is short, hundreds of times over: it is told so
+      # as often as the file says.
+      - name: Have the first program run another while memory is short again and again
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          echo "20 30" > target/debug/pressure-trial.txt
+          echo "memory is short for 20 ms of every 50:  " >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 4 target/debug || failed=1
+          rm -f target/debug/pressure-trial.txt
+          grep -a "pressure: told" "$RUNNER_TEMP/guest-1.txt" | tail -n 2
+          exit $failed
+
+      # The same, and what the kernel gave back of the records of its pages reads as it was some time before.
+      # Whether Windows does that is what `older` above asks. What the kernel makes of it is said and fails
+      # nothing here.
+      - name: Have the records that were given back read as they were earlier
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          echo "20 30 older" > target/debug/pressure-trial.txt
+          echo "the same, with records that read as they were earlier:  " >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 4 target/debug || failed=1
+          rm -f target/debug/pressure-trial.txt
+          grep -a "pressure: told" "$RUNNER_TEMP"/guest-*.txt | tail -n 4
+          exit $failed
 
       - name: Start thousands of children one after another
         if: ${{ !cancelled() && matrix.computer == 1 }}

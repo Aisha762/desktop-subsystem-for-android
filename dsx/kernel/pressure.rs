@@ -71,6 +71,8 @@ pub(crate) use host::service_at;
 #[cfg(windows)]
 #[path = "pressure.mingw.rs"]
 mod host;
+#[cfg(all(windows, feature = "counts"))]
+pub(crate) use host::trial;
 #[cfg(target_os = "macos")]
 #[path = "pressure.macos.rs"]
 mod host;
