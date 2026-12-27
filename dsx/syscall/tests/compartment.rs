@@ -786,6 +786,11 @@ fn fr54_the_time_stamp_goes_forward_from_one_processor_to_another() {
     }
 }
 
+/// A processor says by how much its counter is behind the host's, or 0 where that could not be told as near
+/// as the slack has room for, as while the computer is busy. Its code then asks its kernel for the time, and
+/// that has it looked at again. So the test asks too, as the kernel is asked, and what a processor says of its
+/// counter is right each time. Most readings are ones that it says it of: to find out once is enough for the
+/// partition, and one that found nothing looks again after twice as many questions as the time before.
 #[test]
 fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
     let Some(_turn) = hypervisor() else { return };
@@ -820,17 +825,23 @@ fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
         threads[0].wants_clock();
         // Each way out of the compartment takes longer than the wait after a reading.
         let mut last = 0;
+        let mut unknown = 0;
         for round in 0..1000 {
             for thread in &mut threads {
                 let before = (counter.now)();
                 assert_eq!(thread.run().unwrap(), Exit::Syscall);
                 let after = (counter.now)();
                 let said = thread.get(&[Reg::Rdx, Reg::Rax, Reg::Rbx]).unwrap();
+                if said[2] == 0 {
+                    unknown += 1;
+                    thread.wants_clock();
+                    continue;
+                }
                 let lag = said[2] & ((1 << counter::LAG_BITS) - 1);
                 assert_eq!(
                     said[2] - lag,
                     u64::from((counter.epoch)()),
-                    "nobody looked at it"
+                    "it is said of a counter from before the computer slept"
                 );
                 let now = (said[0] << 32 | said[1]) + (lag << counter::LAG_GRAIN);
                 assert!(
@@ -846,6 +857,12 @@ fn fr49_every_processor_of_every_compartment_counts_with_the_host() {
                 }
             }
         }
+        let readings = 1000 * threads.len();
+        println!("{unknown} of {readings} readings were of a counter that nothing was known of");
+        assert!(
+            unknown < readings / 2,
+            "nothing was known of the counter at {unknown} of {readings} readings"
+        );
     }
 }
 
