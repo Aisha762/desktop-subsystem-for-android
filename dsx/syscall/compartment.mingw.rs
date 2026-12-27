@@ -1658,43 +1658,6 @@ mod tests {
         }
     }
 
-    /// The kernel's code and what it only reads are taken up whole, and its data is not.
-    #[test]
-    fn nfr4_the_kernels_code_is_taken_up_before_a_thread_runs_it() {
-        const VIEW: u64 = dsx_memory::VIEW;
-        const DATA: u64 = 2 * PIECE;
-        let Some(_turn) = hypervisor() else {
-            return;
-        };
-        let (kernel, _) = kernel_with(&[]);
-        let compartment = crate::Compartment::resting_with(kernel).unwrap();
-        let Some(compartment) = compartment else {
-            eprintln!("skipped: this processor has too few addresses");
-            return;
-        };
-        let _awake = compartment.awake().unwrap();
-        let maker = dsx_memory::Pool::create(4 * VIEW).unwrap();
-        let theirs = dsx_memory::Pool::open(maker.len()).unwrap();
-        maker.commit(0, 3 * VIEW).unwrap();
-        maker.write(0, &vec![0xF4; 3 * VIEW as usize]).unwrap();
-        for piece in [0, PIECE, DATA] {
-            give_to(&maker, &theirs, piece);
-            // SAFETY: the pool outlives the compartment's use of it, which ends with this test.
-            unsafe { compartment.attach_kernel(piece, theirs.address(piece), VIEW as usize) }
-                .unwrap();
-            assert_eq!(theirs.piece_held(piece), 0);
-            compartment.take_up_constant(piece, VIEW);
-        }
-        assert_eq!(
-            [0, PIECE].map(|piece| theirs.piece_held(piece)),
-            [u16::MAX; 2]
-        );
-        assert_eq!(theirs.piece_held(DATA), 0, "it is data");
-        for piece in [0, PIECE, DATA] {
-            compartment.detach_kernel(piece, VIEW as usize).unwrap();
-        }
-    }
-
     /// A page of the kernel's that nobody used has no memory, and to take it up would give it some.
     #[test]
     fn x_nfr4_the_pages_of_a_piece_that_are_named_are_taken_up_and_no_other_comes_to_be() {

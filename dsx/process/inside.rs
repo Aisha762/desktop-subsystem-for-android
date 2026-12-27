@@ -168,13 +168,10 @@ unsafe fn attach_piece(
     from: u64,
 ) -> Result<(), dsx_syscall::Error> {
     match pool.block().is_some_and(|block| block.all.contains(&from)) {
-        true => {
-            let len = pool.piece_len(from);
-            // SAFETY: the caller's contract.
-            unsafe { compartment.attach_kernel(from, pool.address(from), len as usize) }?;
-            compartment.take_up_constant(from, len);
-            Ok(())
-        }
+        // SAFETY: the caller's contract.
+        true => unsafe {
+            compartment.attach_kernel(from, pool.address(from), pool.piece_len(from) as usize)
+        },
         // SAFETY: the pool has all addresses of the kernel's memory for as long as the process lives,
         // and a piece that goes leaves its own reserved.
         false => unsafe { host::attach(compartment, pool, from) },

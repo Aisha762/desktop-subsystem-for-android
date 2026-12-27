@@ -266,16 +266,6 @@ impl Compartment {
         }
     }
 
-    /// Has the hypervisor take up the `len` bytes from byte `from` of the kernel's code and constants, which are
-    /// attached, as far as the host has them in memory. They are pages of the host's cache that all processes
-    /// share, so no page comes to be by it.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub fn take_up_constant(&self, from: u64, len: u64) {
-        if let Some(kernel) = &self.kernel {
-            kernel.take_up_constant(&self.host, from, len);
-        }
-    }
-
     /// Whether the compartment has a place for the kernel's memory
     /// ([`Compartment::resting_with`]).
     pub fn has_place_for_kernel(&self) -> bool {

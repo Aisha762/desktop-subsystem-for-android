@@ -786,20 +786,10 @@ impl<H: Hypervisor> Compartment<H> {
     /// is not would come to be by this. As for [`Compartment::take_up`], a failure changes nothing.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn take_up_now(&self, ranges: &[(u64, u64)]) {
-        self.take_up_at_once(ranges, true);
-    }
-
-    /// As [`Compartment::take_up_now`], for the code to read. What of them is not in memory is left out.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn take_up_to_read(&self, ranges: &[(u64, u64)]) {
-        self.take_up_at_once(ranges, false);
-    }
-
-    fn take_up_at_once(&self, ranges: &[(u64, u64)], write: bool) {
         if let (Some(partition), false) = (&*self.partition(), ranges.is_empty()) {
             #[cfg(feature = "counts")]
             let from = std::time::Instant::now();
-            self.populate(partition, ranges, write);
+            self.populate(partition, ranges, true);
             #[cfg(feature = "counts")]
             self.took(0, from);
         }
