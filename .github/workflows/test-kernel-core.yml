@@ -731,8 +731,9 @@ jobs:
       - name: Build the programs
         working-directory: dsx
         run: |
-          cargo build -q --release -p dsx-process --bin dsx-process-kernel
-          cargo rustc -q --release -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+          # As they are built to be tested, so that a run that fails says what came before.
+          cargo build -q --release -p dsx-process --bin dsx-process-kernel --features settle-dump
+          cargo rustc -q --release -p dsx-process --bin dsx-process-host --features settle-dump -- -C target-feature=+crt-static
           cargo build -q -p dsx-process --example echo
 
       - name: Run the first program many times
