@@ -54,8 +54,11 @@
 
 /* Blocks that are off the allocator's lists at once, as many as reporting takes. */
 #define AT_ONCE		32
-/* Blocks looked at before the zone's lock is let go, so that nobody waits long for it. */
-#define LOOK_AT		1024
+/*
+ * Blocks looked at before the zone's lock is let go, so that nobody waits long for it. A kernel that ends where such
+ * a list is wrong looks at fewer: the list is turned each time, and that is what goes wrong or not.
+ */
+#define LOOK_AT		(IS_ENABLED(CONFIG_HOSTED_TEST_PAGES_USED) ? 32 : 1024)
 /* The part of the pages of processes that has to end for a pass, and the least that is worth one. */
 #define REAL_SHARE	32
 #define LEAST		((unsigned long)(SZ_1M >> PAGE_SHIFT))

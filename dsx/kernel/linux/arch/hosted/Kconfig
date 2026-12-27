@@ -198,8 +198,10 @@ config HOSTED_TEST_PAGES_USED
 	help
 	  Keeps which pages are allocated beside the allocator's own records, and panics where one of them
 	  is allocated once more, or its memory is about to go to the host. Where a list of pages is wrong,
-	  it says who allocated or freed the pages there last. For a kernel that is made to be tested: it
-	  takes 32 bytes for each page that was ever used, and time for each that is allocated.
+	  it says who allocated or freed the pages there last and what was done to the list. It also panics
+	  where a list of free pages is changed without the lock of its zone, and where a change of it is not
+	  there as that lock is let go of. For a kernel that is made to be tested: it takes 32 bytes for each
+	  page that was ever used, 7 MiB for the changes, and time for each page that is allocated.
 
 config HOSTED_TEST_ONE_PROCESSOR
 	bool "End the kernel where two run as one processor"
