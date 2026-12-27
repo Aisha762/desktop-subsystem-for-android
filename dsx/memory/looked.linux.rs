@@ -469,6 +469,31 @@ impl Looked {
         self.due.push((at, len, what));
     }
 
+    /// New pages come from `at`, to be written, once the process made its calls. Together with those asked for
+    /// just before them they may be enough to be left to the host ([`FREE_LEAST`]): the kernel tells of a page
+    /// that a program touched and of those it brings with it as two runs, since they lie apart in the pool.
+    fn due_new(&mut self, at: u64, len: u64) {
+        let (mut from, mut all) = (at, len);
+        if let Some(&(before, bytes, what)) = self.due.last() {
+            let new = matches!(what, Due::Zeros { write: true } | Due::Free);
+            let its = self.part(before, bytes, before);
+            // All of them, with the usual rights: what else was done to one had these settled first.
+            let usual = |(start, part, how)| {
+                (start, part) == (before, bytes) && matches!(how, Some(How::Open | How::Free))
+            };
+            if new && before + bytes == at && its.is_some_and(usual) {
+                self.due.pop();
+                (from, all) = (before, bytes + len);
+            }
+        }
+        let (what, how) = match all >= FREE_LEAST {
+            true => (Due::Free, How::Free),
+            false => (Due::Zeros { write: true }, How::Open),
+        };
+        self.due.push((from, all, what));
+        self.mark(from, all, how);
+    }
+
     fn change_rights(&self, outside: &Outside, at: u64, len: u64, write: bool) -> Result<()> {
         match outside.writable(at, len, write) {
             // More than one of the host's mappings: the pages alone, and not what is between them.
@@ -616,10 +641,8 @@ impl Looked {
             if !self.looks_after(start) {
                 // The host has no more mappings for it.
                 self.inner.map(start, part, access, Shows::Fresh)?;
-            } else if access == Access::READ_WRITE && part >= FREE_LEAST && self.usual(Access::READ)
-            {
-                self.due(start, part, Due::Free);
-                self.mark(start, part, How::Free);
+            } else if access == Access::READ_WRITE && self.usual(Access::READ) {
+                self.due_new(start, part);
             } else if self.usual(access) {
                 let write = access.write;
                 self.due(start, part, Due::Zeros { write });

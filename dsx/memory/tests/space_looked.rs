@@ -949,6 +949,52 @@ fn nfr1_a_page_that_comes_back_to_its_place_leaves_the_others_looked_after() {
     assert_eq!(g.read(here + PAGE), Some([0; 8]));
 }
 
+/// The page that a program touched and those that come with it lie apart in the pool, and are one run of new
+/// pages all the same: they are left to the host together, and a change of their rights finds all of them.
+#[test]
+fn nfr1_new_pages_that_come_in_two_parts_are_left_to_the_host_as_one() {
+    if host_lets() != Some(true) {
+        return;
+    }
+    let mut g = guest(true);
+    let at = g.page(16);
+    let before = mappings(&g);
+    // The first call of the process looks after what is around.
+    g.asks(&[own(at, 1, 40 * PAGE, BOTH), own(at + PAGE, 15, 0, BOTH)]);
+    println!(
+        "mappings before {before}, and with the run {}",
+        mappings(&g)
+    );
+    let mut entries = [1u8; 16];
+    // SAFETY: the pages are this process's, and the call writes a byte for each.
+    let told = unsafe { libc::mincore(at as *mut _, 16 * PAGE as usize, entries.as_mut_ptr()) };
+    assert_eq!(told, 0);
+    assert_eq!(entries.map(|it| it & 1), [0; 16], "nobody touched one");
+    assert!(g.write(at + 3 * PAGE, [3; 8]));
+    for page in 0..16 {
+        let wanted = if page == 3 { [3; 8] } else { [0; 8] };
+        assert_eq!(g.read(at + page * PAGE), Some(wanted), "page {page}");
+    }
+    let read_only = [
+        own(at, 1, 40 * PAGE, Access::READ),
+        own(at + PAGE, 15, 0, Access::READ),
+    ];
+    g.asks(&read_only);
+    for page in 0..16 {
+        assert!(!g.write(at + page * PAGE, [9; 8]), "page {page}");
+    }
+    assert_eq!(g.read(at + 3 * PAGE), Some([3; 8]));
+    // Fewer than are worth it come as before.
+    let few = g.page(60);
+    g.asks(&[
+        own(few, 1, 41 * PAGE, BOTH),
+        own(few + PAGE, 3, 20 * PAGE, BOTH),
+    ]);
+    for page in 0..4 {
+        assert!(g.write(few + page * PAGE, [page as u8; 8]));
+    }
+}
+
 /// The first write after a fork has a copy come beside a page that was away and is back where it was first. The
 /// page it is of is on its place by then.
 #[test]
