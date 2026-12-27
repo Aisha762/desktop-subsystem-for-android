@@ -191,6 +191,13 @@ aapt2 from the Android SDK's build-tools for the system screen overlays.
   The overlay also turns off the fade of the screen as it goes off
   (`config_displayColorFadeDisabled`): Android keeps a picture of the whole guest display for it,
   65 MiB at 4097 by 4097 pixels, and no host shows that display.
+  This overlay and the build's own two static overlays of the framework are not in the image as
+  overlays: `fold_overlays.py` writes what they say into `framework-res.apk`. The zygote starts
+  `idmap2` and waits for it at every start of Android as long as there is one static overlay of the
+  framework, and every process maps each of them. `make-image.py` reads the result again and stops
+  unless every resource has the value it had with the overlays, and `check-image.py` rejects an image
+  with one left. The overlays that need a property, for Google Play and for the computer's SIM, stay
+  overlays, so `idmap2` still runs for whoever has turned one of those on.
 - A second static overlay (`/vendor/overlay/DsaSettingsOverlay.apk`) replaces Settings'
   toolbar back icon (`settingslib_expressive_icon_back`). SettingsLib draws its 40 dp circle
   16 dp into the 56 dp button, so the circle's centre is 8 dp right of the button's. The

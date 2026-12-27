@@ -98,6 +98,7 @@ from android_resources import (  # noqa: E402
     arsc_entry_offsets, complex_dimension, xml_strings,
 )
 import app_list  # noqa: E402
+import fold_overlays  # noqa: E402
 
 # The host is the shell: no launcher, no SystemUI, no keyboard app in the guest.
 SHELL_APPS = ["Launcher3QuickStep", "SystemUI", "LatinIME"]
@@ -2539,12 +2540,56 @@ def system_overlay_sources(dest, apk, record=None):
         design_overlay_sources(dest, apk, record)
 
 
-def build_system_overlays(aapt2, framework_res, work, tables):
+def fold_framework_overlays(target_files, framework_overlay=None):
+    """The published framework-res with the static overlays of the framework in it, the build's and
+    DSA's (`framework_overlay`, if there is one), and the names of those that are in it now. Android
+    then starts no idmap2 for them, which the zygote would wait for at every start. Raises when a
+    resource does not say what it said with the overlays."""
+    with zipfile.ZipFile(target_files) as z:
+        published = z.read(FRAMEWORK_RES)
+        names = [name for name in z.namelist() if not removed(name) and name != FRAMEWORK_OVERLAY_APK]
+        ours = {} if framework_overlay is None else {FRAMEWORK_OVERLAY_APK: Path(framework_overlay).read_bytes()}
+        overlays = fold_overlays.static_overlays([*names, *ours],
+                                                 lambda name: ours[name] if name in ours else z.read(name))
+    sets = arsc_overlayables(apk_resource_table(published))
+    if sets:
+        raise ValueError(f"the framework declares overlayable sets ({', '.join(sorted(sets))}), which let an "
+                         "overlay replace only some of its resources, and what is put into it here is not held to them")
+    folded = fold_overlays.fold(published, overlays)
+    problems = fold_overlays.folded_problems(published, overlays, folded)
+    if problems:
+        raise ValueError("framework-res does not say what it said with its overlays: " + "; ".join(problems[:20]))
+    for name, _ in overlays:
+        print(f"{name} is in framework-res now", flush=True)
+    return folded, {name for name, _ in overlays}
+
+
+def framework_overlay_in(names, read):
+    """Where the values of DSA's framework overlay are in an image, and the APK with them: framework-res
+    (fold_framework_overlays()), or the overlay itself. The path alone when they are nowhere."""
+    if FRAMEWORK_RES in names:
+        apk = read(FRAMEWORK_RES)
+        record = fold_overlays.record_of(apk)
+        if record and any(overlay["file"] == FRAMEWORK_OVERLAY_APK for overlay in record["overlays"]):
+            return FRAMEWORK_RES, apk
+    return FRAMEWORK_OVERLAY_APK, read(FRAMEWORK_OVERLAY_APK) if FRAMEWORK_OVERLAY_APK in names else None
+
+
+def framework_fold_problems(names, read):
+    """What would have the zygote start idmap2 and wait for it: a static overlay of the framework."""
+    return [f"{name} is a static overlay of the framework and not in framework-res, so each start of Android "
+            "waits for idmap2" for name, _ in fold_overlays.static_overlays(names, read)]
+
+
+def build_system_overlays(aapt2, framework_res, work, tables, fold=None):
     """Builds every system screen overlay against `framework_res`, each first checked against
     the resource table of the package it overlays (`tables`, by overlay file): an overlay
     that would replace a resource the package lacks was written for another build, and the
     image is not made. Returns the framework overlay, the Settings overlay and the others
-    ({file name: APK})."""
+    ({file name: APK}).
+
+    `fold` is given the framework overlay once it is built, puts it into `framework_res` and returns
+    that one's resource table. The others are built against that, and no framework overlay is returned."""
     framework_table = tables["DsaFrameworkOverlay.apk"]
     records = {}
     unlinkable = []
@@ -2569,6 +2614,12 @@ def build_system_overlays(aapt2, framework_res, work, tables):
         raise ValueError("the overlays name framework resources that cannot be linked against this image's "
                          "framework-res:\n  " + "\n  ".join(unlinkable))
     framework_overlay = build_framework_overlay(aapt2, framework_res, work, records["DsaFrameworkOverlay.apk"])
+    if fold is not None:
+        framework_table = fold(framework_overlay)
+        framework_overlay = None
+        for overlay in SYSTEM_OVERLAYS:
+            target = framework_table if overlay["target"] == "android" else tables[overlay["apk"]]
+            records[overlay["apk"]] = overlay_record(overlay["target"], framework_table, target)
     settings_overlay = build_settings_overlay(aapt2, framework_res, work, records["DsaSettingsOverlay.apk"])
     others = {apk: build_design_overlay(aapt2, framework_res, work, apk, records[apk]) for apk in DESIGN_OVERLAYS}
     return framework_overlay, settings_overlay, others
@@ -2583,23 +2634,30 @@ def system_overlay_problems(names, read):
     framework = table_digest(read(FRAMEWORK_RES)) if FRAMEWORK_RES in names else None
     for overlay in SYSTEM_OVERLAYS:
         path = f"VENDOR/overlay/{overlay['apk']}"
+        folded = False
+        if path == FRAMEWORK_OVERLAY_APK:
+            path, apk = framework_overlay_in(names, read)
+            folded = path == FRAMEWORK_RES
         if path not in names:
             problems.append(f"{path} is missing, so {overlay['without']}")
             continue
-        record = system_overlay_record_of(read(path))
-        if not isinstance(record, dict) or record.get("target") != overlay["target"]:
+        record = None if folded else system_overlay_record_of(read(path))
+        if folded:
+            # It was checked against this framework-res as it was put into it.
+            pass
+        elif not isinstance(record, dict) or record.get("target") != overlay["target"]:
             problems.append(f"{path} does not say which framework-res and {overlay['target']} it was built "
                             "against, so nothing shows it matches this image")
             continue
-        if framework is not None and record.get("framework_res") != framework:
+        if not folded and framework is not None and record.get("framework_res") != framework:
             problems.append(f"{path} was built against another framework-res than this image's, so its "
                             "references into the framework may name other resources")
         target = apk_named(names, overlay["target_apk"]) if overlay["target_apk"] else None
-        if target is not None and record.get("target_resources") != table_digest(read(target)):
+        if not folded and target is not None and record.get("target_resources") != table_digest(read(target)):
             problems.append(f"{path} was built for another build of {overlay['target']} than {target}, so "
                             "what it replaces may not be there")
-        if path == FRAMEWORK_OVERLAY_APK:
-            with zipfile.ZipFile(io.BytesIO(read(path))) as apk:
+        if path == FRAMEWORK_OVERLAY_APK or folded:
+            with zipfile.ZipFile(io.BytesIO(apk)) as apk:
                 table = apk.read("resources.arsc") if "resources.arsc" in apk.namelist() else None
             try:
                 found = status_bar_overlay_problems(table) if table is not None else ["it has no resource table"]
@@ -4596,7 +4654,7 @@ def display_rotation_problems(names, read):
     window manager's base settings."""
     problems = []
     turns = "so Android turns its display by itself and an app on a turned convertible shows upside down"
-    for path, name in [(FRAMEWORK_OVERLAY_APK, AUTO_ROTATION),
+    for path, name in [(framework_overlay_in(names, read)[0], AUTO_ROTATION),
                        (f"VENDOR/overlay/{SETTINGS_PROVIDER_OVERLAY_APK}", ACCELEROMETER_ROTATION_DEFAULT)]:
         if path not in names:
             problems.append(f"{path} is missing, so nothing sets {name} to false, {turns}")
@@ -8329,15 +8387,16 @@ def recompile_precompiled_sepolicy(otatools, cil_map, vendor_version, genfs_vers
 
 
 def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=None, channeld=None,
-           agent=None, hwcomposer=None, framework_overlay=None, settings_overlay=None, power_hal=None,
-           codec2=None, audio=None, gnss_hal=None, bluetooth_hal=None, radio_hal=None,
+           agent=None, hwcomposer=None, framework_overlay=None, folded_framework=None,
+           settings_overlay=None, power_hal=None, codec2=None, audio=None, gnss_hal=None, bluetooth_hal=None, radio_hal=None,
            sensors=None, camera=None, arm_translation=None, framework=None, overlays=None, su_client=None,
            arch=None, default_apps_payloads=None):
     """Copies target_files, removing the shell apps and the published kernel modules,
     switching to a user build and adding DSA's mount table, the control channel
     daemon when `channeld` names one, the agent when `agent` names its APK, DSA's
     composer in place of Cuttlefish's when `hwcomposer` names one, the framework overlay
-    when `framework_overlay` names its APK, the Settings overlay when `settings_overlay`
+    when `framework_overlay` names its APK, framework-res with its static overlays in it, and
+    without those, when `folded_framework` has both (fold_framework_overlays()), the Settings overlay when `settings_overlay`
     names its APK, and DSA's power and health HALs in place of
     Cuttlefish's when `power_hal` names the folder that holds dsa-power and dsa-health, and
     DSA's codec HAL, whose video decoders decode on the host's GPU, when `codec2` names it,
@@ -8386,6 +8445,8 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
     agent_payload = Path(agent).read_bytes() if agent else None
     hwcomposer_payload = Path(hwcomposer).read_bytes() if hwcomposer else None
     overlay_payload = Path(framework_overlay).read_bytes() if framework_overlay else None
+    # The framework's resources with the static overlays of the framework in them.
+    framework_res_payload, folded_overlays = folded_framework or (None, set())
     settings_overlay_payload = Path(settings_overlay).read_bytes() if settings_overlay else None
     design_payloads = {name: Path(apk).read_bytes() for name, apk in (overlays or {}).items()}
     has_hwcomposer = hwcomposer_payload is not None
@@ -8455,7 +8516,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
     host_wifi = framework is not None and WIFI_JAR in framework
     build_tag = image_build_tag([
         graphics_payload, vulkan_payload, channeld_payload, agent_payload, hwcomposer_payload,
-        overlay_payload, settings_overlay_payload, *design_payloads.values(),
+        overlay_payload, framework_res_payload, settings_overlay_payload, *design_payloads.values(),
         *(power_payloads or {}).values(), *(codec2_payloads or {}).values(),
         audio_payload, *(gnss_payloads or {}).values(), *(bluetooth_payloads or {}).values(),
         *(radio_payloads or {}).values(), *(sensors_payloads or {}).values(),
@@ -8684,6 +8745,8 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                     moved.external_attr = info.external_attr
                     zout.writestr(moved, zin.read(name))
                 continue
+            if name in folded_overlays:
+                continue
             if name == SU_CLIENT_BINARY and su_payload is not None:
                 continue
             if name == AOSP_XBIN_SU_BINARY and channeld_payload is not None:
@@ -8725,6 +8788,8 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                 data = new_sha256.encode()
             elif name == "META/file_contexts.bin":
                 data = compiled_file_contexts
+            elif name == FRAMEWORK_RES and framework_res_payload is not None:
+                data = framework_res_payload
             elif name == GFXSTREAM_LIBRARY and graphics_payload is not None:
                 data = graphics_payload
                 replaced_graphics_payload = True
@@ -8807,6 +8872,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                         if not any(f'name="{a}.apk"' in line.decode()
                                    for a in REMOVED_APPS + ["DsaAgent"]
                                    + [Path(overlay).stem for overlay in SYSTEM_OVERLAY_FILES]
+                                   + sorted(Path(overlay).stem for overlay in folded_overlays)
                                    + ([Path(app["image"]).stem for app in apps_in_image if not in_apex(app)]
                                       + [r for app in default_apps() for r in app["replaces"]]
                                       if default_apps_payloads is not None else []))
@@ -11802,21 +11868,30 @@ def main():
     framework_overlay = None
     settings_overlay = None
     design_overlays = None
+    framework_res = work / "framework-res.apk"
+    folded_framework = []
+
+    def fold(overlay):
+        folded_framework[:] = fold_framework_overlays(target_files, overlay)
+        framework_res.write_bytes(folded_framework[0])
+        return apk_resource_table(folded_framework[0])
+
     aapt2 = args.aapt2 or find_aapt2()
     if aapt2:
-        framework_res = work / "framework-res.apk"
         with zipfile.ZipFile(target_files) as z:
             framework_res.write_bytes(z.read(FRAMEWORK_RES))
             tables = system_overlay_targets(z, otatools, work, env, replaced=default_apps_payloads)
         framework_overlay, settings_overlay, design_overlays = build_system_overlays(
-            aapt2, framework_res, work, tables)
+            aapt2, framework_res, work, tables, fold=fold)
     else:
+        fold(None)
         print("no aapt2, so the image has none of the system screen overlays", flush=True)
 
     modified = work / "modified.zip"
     modify(target_files, modified, graphics_library=graphics_library, vulkan_driver=vulkan_driver,
            otatools=otatools, channeld=args.channeld, agent=args.agent, hwcomposer=args.hwcomposer,
-           framework_overlay=framework_overlay, settings_overlay=settings_overlay, power_hal=args.power_hal,
+           framework_overlay=framework_overlay, folded_framework=folded_framework,
+           settings_overlay=settings_overlay, power_hal=args.power_hal,
            codec2=args.codec2, audio=args.audio, gnss_hal=args.gnss_hal, bluetooth_hal=args.bluetooth_hal,
            radio_hal=args.radio_hal,
            sensors=args.sensors, camera=args.camera, arm_translation=args.arm_translation,
