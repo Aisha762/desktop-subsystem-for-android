@@ -10,6 +10,14 @@
 //!
 //!   older fill [<MiB to leave free>]
 //!
+//! On one that somebody uses it asks the same of its own pages alone, which are 112 MiB:
+//!
+//!   older own <minutes>
+//!
+//! It takes them out of its working set, at the lowest priority that memory has, and waits so many minutes at most,
+//! each of the two times, until Windows has put them away by itself. It says how many went where, as Windows tells
+//! it. Where memory is plentiful few or none go, and then what is read says nothing.
+//!
 //! What it finds does not make it fail.
 
 #[cfg(windows)]
@@ -25,15 +33,21 @@ fn main() {
 #[cfg(windows)]
 mod probe {
     use std::ptr::{null, null_mut};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, DiscardVirtualMemory, MapViewOfFile, SetProcessWorkingSetSizeEx,
         VirtualAlloc, VirtualFree, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         PAGE_READWRITE,
     };
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EmptyWorkingSet, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+    };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessMemoryPriority, SetProcessInformation,
+        MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_VERY_LOW,
+    };
 
     const PAGE: usize = 4096;
     /// Pages of each case.
@@ -166,13 +180,102 @@ mod probe {
         }
     }
 
+    /// How this process has its pages leave memory.
+    #[derive(Clone, Copy)]
+    enum Leaves {
+        /// By filling the computer's but for so many bytes.
+        Fill(u64),
+        /// By waiting for so long at most.
+        Waits(Duration),
+    }
+
+    /// Where the pages of a case are that this process does not have in its working set: in memory still, in the
+    /// paging file or what Windows compresses, or nowhere.
+    fn places(view: *const u8) -> [usize; 3] {
+        let mut pages: Vec<_> = (0..PAGES)
+            .map(|page| PSAPI_WORKING_SET_EX_INFORMATION {
+                VirtualAddress: view.wrapping_add(page * PAGE).cast_mut().cast(),
+                // SAFETY: plain bits, which the call writes.
+                VirtualAttributes: unsafe { std::mem::zeroed() },
+            })
+            .collect();
+        // SAFETY: room of the size that is said.
+        let told = unsafe {
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                pages.as_mut_ptr().cast(),
+                size_of_val(&pages[..]) as u32,
+            )
+        };
+        assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
+        let mut found = [0; 3];
+        for page in pages {
+            // SAFETY: both views of the union are the same word.
+            let flags = unsafe { page.VirtualAttributes.Flags };
+            // The lowest bit says that the page is in the working set. Bits 22 and 23 say otherwise where it is.
+            found[match (flags & 1, flags >> 22 & 3) {
+                (0, 2) => 1,
+                (0, 0) => 2,
+                _ => 0,
+            }] += 1;
+        }
+        found
+    }
+
+    /// Has the pages leave memory, by which way that is, and says of each case where they are then.
+    fn leave(how: Leaves, view: *mut u8) {
+        let most = match how {
+            Leaves::Fill(leave) => return leave_memory(leave),
+            Leaves::Waits(most) => most,
+        };
+        let since = Instant::now();
+        let all = || {
+            CASES.map(|case| {
+                // SAFETY: inside the view.
+                places(unsafe { view.add(case as usize * PAGES * PAGE) })
+            })
+        };
+        loop {
+            // SAFETY: only the working set is emptied.
+            unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+            if all().iter().all(|&[here, ..]| here == 0) || since.elapsed() >= most {
+                break;
+            }
+            // Nothing says that a page of another list than this process's went.
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        println!("after {:.0} s:", since.elapsed().as_secs_f32());
+        for (case, [here, away, nowhere]) in CASES.into_iter().zip(all()) {
+            println!("  {case:?}: {here} in memory, {away} put away, {nowhere} nowhere");
+        }
+    }
+
     pub fn main() {
         let mut words = std::env::args().skip(1);
-        if words.next().as_deref() != Some("fill") {
-            println!("this fills the computer's memory: older fill [<MiB to leave free>]");
-            return;
+        let (what, number) = (words.next(), words.next().and_then(|it| it.parse().ok()));
+        let how = match (what.as_deref(), number) {
+            (Some("fill"), leave) => Leaves::Fill(leave.unwrap_or(256) << 20),
+            (Some("own"), Some(minutes)) => Leaves::Waits(Duration::from_secs(minutes * 60)),
+            _ => {
+                println!("older own <minutes>, or for a computer that nobody uses, whose memory it fills: older fill [<MiB to leave free>]");
+                return;
+            }
+        };
+        if let Leaves::Waits(_) = how {
+            let lowest = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_VERY_LOW,
+            };
+            // SAFETY: a structure of the size that is said, of this process alone.
+            let done = unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessMemoryPriority,
+                    (&raw const lowest).cast(),
+                    size_of_val(&lowest) as u32,
+                )
+            };
+            assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
         }
-        let leave = words.next().map_or(256, |it| it.parse().unwrap()) << 20;
         let len = CASES.len() * PAGES * PAGE;
         // SAFETY: a new section of the paging file.
         let section = unsafe {
@@ -192,7 +295,7 @@ mod probe {
         for at in 0..CASES.len() {
             write(of(one, at), 1);
         }
-        leave_memory(leave);
+        leave(how, one);
         for (at, case) in CASES.into_iter().enumerate() {
             let its = of(one, at);
             match case {
@@ -220,7 +323,7 @@ mod probe {
                 _ => {}
             }
         }
-        leave_memory(leave);
+        leave(how, one);
         for (at, case) in CASES.into_iter().enumerate() {
             println!("{case:?}: {}", said(read(of(one, at))));
         }
