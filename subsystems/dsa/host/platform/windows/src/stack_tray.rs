@@ -643,6 +643,7 @@ fn ask(open: usize) -> bool {
         fluent_dialog::show(fluent_dialog::Request {
             text: &text,
             timeout: None,
+            over: None,
         }),
         Answer::Confirmed { .. }
     )
