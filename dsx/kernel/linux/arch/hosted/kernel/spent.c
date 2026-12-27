@@ -46,6 +46,8 @@
 #include <asm/syscall.h>
 #include <asm/vectors.h>
 
+#include "../fs/calls_test.h"
+
 /* So that a check that compiles every file has nothing to compile in this one. */
 #ifdef CONFIG_HOSTED_TEST_SPENT
 /* The longest line of the kernel's log holds this many bytes, and every sum of a row fits. */
@@ -881,6 +883,8 @@ void hosted_spent_say(void)
 	}
 	say_ciphers();
 	say_bytes();
+	if (IS_ENABLED(CONFIG_HOSTED_TEST_DATA_CALLS))
+		data_test_say();
 }
 
 static int __init spent_start(void)
