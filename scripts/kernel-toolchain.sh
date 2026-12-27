@@ -26,8 +26,8 @@ mirror="$home/linux"
 # such an option builds would never be compiled here.
 options="$home/guest.config"
 arches=(x86_64 tests arm64 wasm)
-# `tests` is x86_64 with what the core's own test kernel is built with. It leaves out much of what Android's has,
-# so the kernel's structures have other sizes there.
+# `tests` is x86_64 with what the core's own test kernels are built with, all in one: the kernel's tests of itself
+# are compiled there alone. It leaves out much of what Android's has, so the kernel's structures have other sizes.
 test_options="$home/tests.config"
 # The packages the "Core kernel test" workflow installs, with make and git, which its runner
 # has already, and the ARM64 cross compiler and binutils. clang compiles for ARM64 itself; GNU's
@@ -59,7 +59,7 @@ sync_tree() {
     local from="$1/dsx/kernel/linux" to="$2" file rel
     mkdir -p "$to"
     tr -d '\r' <"$1/dsa/kernel/hosted.config" >"$options"
-    cat "$from/tests/init.config" "$from/tests/checks.config" | tr -d '\r' >"$test_options"
+    cat "$from/tests/init.config" "$from/tests/checks.config" "$from/tests/own-tests.config" | tr -d '\r' >"$test_options"
     while IFS= read -r -d '' file; do
         rel="${file#"$from"/}"
         mkdir -p "$(dirname "$to/$rel")"
