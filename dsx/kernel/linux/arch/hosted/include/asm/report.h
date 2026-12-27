@@ -61,19 +61,6 @@ unsigned long hosted_stacks_longest_ns(void);
 unsigned long hosted_away_give_back(void);
 unsigned long hosted_away_closed(void);
 
-/*
- * Lets go of the page tables that hold pages of files alone, of every process (mm/tables.c). Their memory is
- * free when this returns. And those of one address space, which says how many went.
- */
-#if defined(CONFIG_PT_RECLAIM) && !defined(CONFIG_HOSTED_WASM)
-void hosted_tables_let_go(void);
-unsigned long hosted_tables_of(struct mm_struct *mm);
-#else
-static inline void hosted_tables_let_go(void)
-{
-}
-#endif
-
 /* Tells the host of the free blocks below 2^`order` pages, if that was asked for (mm/small.c). */
 void hosted_small_give_back(unsigned int order);
 /* Has a pass over the small blocks follow, as nobody looks at the guest (mm/small.c). */
