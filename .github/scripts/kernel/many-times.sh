@@ -61,13 +61,16 @@ fi
 failed=0
 for at in $(seq "$often"); do
   if once > "$said/$at.txt" 2>&1; then
+    # A page that came too early did no harm, but who has it come is not known.
+    came=$(grep -a -c "a page had come at" "$said/$at.txt" || true)
+    [ "$came" -eq 0 ] || echo "== run $at was right, and a page came $came times before its address was looked after: $(grep -a -m 1 -o "a page had come at.*" "$said/$at.txt")"
     rm "$said/$at.txt"
   else
     failed=$((failed + 1))
     echo "== run $at failed"
     # Everything that is known of a page without what was written to it.
     grep -a -F "hosted_page: " "$said/$at.txt" || true
-    grep -a -E "traced: (a|one|the|\.\.\.) |cannot run a thread|ended by itself|did not take its registers|as it could not|: (there are no addresses|it did not begin|it has not taken)|exitcode=" "$said/$at.txt" |
+    grep -a -E "a page had come at|traced: (a|one|the|\.\.\.) |cannot run a thread|ended by itself|did not take its registers|as it could not|: (there are no addresses|it did not begin|it has not taken)|exitcode=" "$said/$at.txt" |
       grep -a -v "exitcode=0x00000700" | sort | uniq -c | head -n 12 || true
     tail -n 2 "$said/$at.txt"
   fi

@@ -608,19 +608,21 @@ impl AddressSpace {
         let mapped = self.runs.holding(guest);
         let place = self.owned.within_from(at, 1, at).map(|it| it.2);
         let parked = self.parked.within_from(guest, 1, guest).map(|it| it.2);
-        let mut said = format!(
+        // The most telling at the end, as whoever keeps this may cut its beginning.
+        let mut said = String::new();
+        for one in &pages {
+            let place = self.room.shelf(*one);
+            said += &format!(
+                "the place of {one:#x}: {}; ",
+                self.calls.done_to(place, PAGE)
+            );
+        }
+        said += &format!(
             "pass {}; mapped: {mapped:?}; its own: {place:?}; parked: {parked:?}; {}; {}",
             self.passes,
             self.calls.said_of(guest),
             self.calls.done_to(guest, PAGE),
         );
-        for one in &pages {
-            let place = self.room.shelf(*one);
-            said += &format!(
-                "; the place of {one:#x}: {}",
-                self.calls.done_to(place, PAGE)
-            );
-        }
         said += "; changes:";
         for (pass, change) in self.changed.iter().filter(|(_, change)| its(change)) {
             said += &format!(" [{pass}: {change:?}]");
