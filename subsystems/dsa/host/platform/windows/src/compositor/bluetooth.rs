@@ -68,6 +68,7 @@ fn ask_to_pair(device: &str, code: Option<&str>) -> bool {
         fluent_dialog::show(fluent_dialog::Request {
             text: &text,
             timeout: Some(PAIRING_ANSWER_WITHIN),
+            over: None,
         }),
         Answer::Confirmed { .. }
     )
