@@ -1252,7 +1252,13 @@ fn program(life: &mut Life<'_>, mut request: Request) -> Result<Over, Failure> {
                 // The new program's thread is this one.
                 thread.begin(registers::START, registers::START)?;
                 let mut memory = process.memory.first();
-                memory.0.clear(compartment)?;
+                let (space, changes) = &mut *memory;
+                // All that had to be applied is. What is left says what the kernel's code attached itself,
+                // which is to go with all the rest.
+                changes.apply(|taken| {
+                    taken.for_each(|change| space.note_left(compartment, &change));
+                });
+                space.clear(compartment)?;
                 if piece != 0 {
                     let at = changes_at - changes_at % VIEW;
                     // SAFETY: the kernel's process made the handle for this process alone, which has

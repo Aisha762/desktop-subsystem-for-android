@@ -532,6 +532,31 @@ fn nfr4_a_copy_is_not_asked_for_again_as_it_is_mapped() {
     assert_eq!(code.read(AT + 11 * PAGE + 3), 0);
 }
 
+/// Another program comes before the process heard of what the kernel's code attached last: that goes with
+/// all the rest.
+#[test]
+fn nfr4_what_the_kernels_code_attached_last_is_not_there_for_the_next_program() {
+    let (_pool, mut space, code) = space();
+    space
+        .apply(&code, [own(AT, 1, 1, Access::READ_WRITE)])
+        .unwrap();
+    let there = AT + 9 * PAGE;
+    let place = code.0.borrow()[&AT].0 + 2 * PAGE as usize;
+    code.0
+        .borrow_mut()
+        .insert(there, (place, Access::READ_WRITE));
+    let left = Change::Noted {
+        guest: there,
+        pages: 1,
+        at: 3 * PAGE,
+        own: 3 * PAGE,
+        access: Access::READ_WRITE,
+    };
+    space.note_left(&code, &left);
+    space.clear(&code).unwrap();
+    assert!(code.0.borrow().is_empty(), "the next program has a page");
+}
+
 /// The process copies a page of its own among the changes: the copy has what the page held then,
 /// whatever becomes of the page after, and no thread that could still write to either is left to.
 #[test]
