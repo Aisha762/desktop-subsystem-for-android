@@ -11,8 +11,9 @@
 #   check <worktree> [--arch A] <file>...    compile these files (paths under dsx/kernel/linux/)
 #
 # The kernel is built for the host's own processor, x86_64 or arm64, or for a browser, wasm, and
-# the environment has a configuration of each. --arch names one of them, or all (the default): a
-# file is compiled for every one whose kernel builds it.
+# the environment has a configuration of each, and one of the core's own test kernel (tests), for
+# x86_64. --arch names one of them, or all (the default): a file is compiled for every one whose kernel
+# builds it.
 #
 # <worktree> is the checkout's path as this distribution sees it (/mnt/d/...). Everything it
 # makes stays in /root/dsx-kernel, on the distribution's own disk.
@@ -24,7 +25,10 @@ mirror="$home/linux"
 # Android's own options, which the kernel DSA ships is built with. Without them a file that only
 # such an option builds would never be compiled here.
 options="$home/guest.config"
-arches=(x86_64 arm64 wasm)
+arches=(x86_64 tests arm64 wasm)
+# `tests` is x86_64 with what the core's own test kernels are built with, all in one: the kernel's tests of itself
+# are compiled there alone. It leaves out much of what Android's has, so the kernel's structures have other sizes.
+test_options="$home/tests.config"
 # The packages the "Core kernel test" workflow installs, with make and git, which its runner
 # has already, and the ARM64 cross compiler and binutils. clang compiles for ARM64 itself; GNU's
 # tools are there for what needs them.
@@ -37,9 +41,10 @@ say() { echo "kernel-toolchain: $*" >&2; }
 
 # Where one processor's kernel is built, its compiler target, and the file that says what it
 # was configured from. x86_64 keeps the names it had before there was a second processor.
-out_of() { case "$1" in x86_64) echo "$home/out" ;; arm64) echo "$home/out-arm64" ;; wasm) echo "$home/out-wasm" ;; esac; }
-target_of_arch() { case "$1" in x86_64) echo x86_64-linux-gnu ;; arm64) echo aarch64-linux-gnu ;; wasm) echo wasm64-unknown-unknown ;; esac; }
-configured_of() { case "$1" in x86_64) echo "$home/configured" ;; arm64) echo "$home/configured-arm64" ;; wasm) echo "$home/configured-wasm" ;; esac; }
+out_of() { case "$1" in x86_64) echo "$home/out" ;; tests) echo "$home/out-tests" ;; arm64) echo "$home/out-arm64" ;; wasm) echo "$home/out-wasm" ;; esac; }
+target_of_arch() { case "$1" in x86_64 | tests) echo x86_64-linux-gnu ;; arm64) echo aarch64-linux-gnu ;; wasm) echo wasm64-unknown-unknown ;; esac; }
+configured_of() { case "$1" in x86_64) echo "$home/configured" ;; tests) echo "$home/configured-tests" ;; arm64) echo "$home/configured-arm64" ;; wasm) echo "$home/configured-wasm" ;; esac; }
+options_of() { case "$1" in tests) echo "$test_options" ;; *) echo "$options" ;; esac; }
 flags_of() {
     flags=(-C "$src" "O=$(out_of "$1")" ARCH=hosted LLVM=1 "CLANG_TARGET_FLAGS_hosted=$(target_of_arch "$1")" -j4)
     # LLVM's linker for WebAssembly is a program of its own.
@@ -54,6 +59,7 @@ sync_tree() {
     local from="$1/dsx/kernel/linux" to="$2" file rel
     mkdir -p "$to"
     tr -d '\r' <"$1/dsa/kernel/hosted.config" >"$options"
+    cat "$from/tests/init.config" "$from/tests/checks.config" "$from/tests/own-tests.config" | tr -d '\r' >"$test_options"
     while IFS= read -r -d '' file; do
         rel="${file#"$from"/}"
         mkdir -p "$(dirname "$to/$rel")"
@@ -91,7 +97,7 @@ sync_arch() {
 
 # What the configuration is made from: when it changes, the kernel is configured again.
 config_key() {
-    cat "$mirror/revision" "$mirror/arch/hosted/configs/"* "$options" | sha256sum | cut -d' ' -f1
+    cat "$mirror/revision" "$mirror/arch/hosted/configs/"* "$(options_of "$1")" | sha256sum | cut -d' ' -f1
     # What only a browser's kernel has: its options and its patches.
     if [[ "$1" == wasm ]]; then
         find "$mirror/wasm" \( -name '*.config' -o -name '*.patch' \) -print0 | sort -z | xargs -0 cat | sha256sum | cut -d' ' -f1
@@ -103,8 +109,10 @@ configured() { [[ "$(config_key "$1")" == "$(cat "$(configured_of "$1")" 2>/dev/
 
 configure() {
     say "configuring the kernel for $1 and generating its headers (build.sh config, prepare)"
-    DSX_KERNEL_ARCH="$1" DSX_KERNEL_SRC="$src" DSX_KERNEL_OUT="$(out_of "$1")" \
-        DSX_KERNEL_CONFIG="$options" nice -n 19 "$mirror/build.sh" prepare
+    local processor="$1"
+    [[ "$1" != tests ]] || processor=x86_64
+    DSX_KERNEL_ARCH="$processor" DSX_KERNEL_SRC="$src" DSX_KERNEL_OUT="$(out_of "$1")" \
+        DSX_KERNEL_CONFIG="$(options_of "$1")" nice -n 19 "$mirror/build.sh" prepare
     config_key "$1" >"$(configured_of "$1")"
 }
 
@@ -171,10 +179,10 @@ target_of() {
     esac
 }
 
-# Whether a kernel builds the files of `owner`: a browser's runs ARM64's programs.
+# Whether a kernel builds the files of `owner`: a browser's runs ARM64's programs, the test kernel x86_64's.
 built_for() {
     local owner="$1" arch="$2"
-    [[ "$owner" == all || "$owner" == "$arch" || ("$owner" == arm64 && "$arch" == wasm) ]]
+    [[ "$owner" == all || "$owner" == "$arch" || ("$owner" == arm64 && "$arch" == wasm) || ("$owner" == x86_64 && "$arch" == tests) ]]
 }
 
 # Whether a file of arch/hosted is one kernel's own, and which: its name ends in _x86_64, _arm64 or
@@ -237,8 +245,8 @@ check() {
     done
     case "$wanted" in
         all) checked=("${arches[@]}") ;;
-        x86_64 | arm64 | wasm) checked=("$wanted") ;;
-        *) say "--arch is x86_64, arm64, wasm or all, not $wanted"; return 2 ;;
+        x86_64 | tests | arm64 | wasm) checked=("$wanted") ;;
+        *) say "--arch is x86_64, tests, arm64, wasm or all, not $wanted"; return 2 ;;
     esac
 
     if [[ ! -e "$src/Makefile" ]]; then
@@ -268,8 +276,8 @@ check() {
                 owner="$(arch_of_file "$file")"
                 built_for "$owner" "$arch" || continue
                 case "$file" in
-                    # Each test program is a program of the guest's, which the other kernels check.
-                    tests/*) [[ "$arch" != wasm ]] || continue ;;&
+                    # Each test program is a program of the guest's, which the products' kernels check.
+                    tests/*) [[ "$arch" != wasm && "$arch" != tests ]] || continue ;;&
                     arch/hosted/*.h) headers=1 ;;
                     arch/hosted/*.c | arch/hosted/*.S)
                         [[ -e "$mirror/$file" ]] && targets+=("$(target_of "$file")") ;;
@@ -350,7 +358,7 @@ check() {
         echo
         echo "The kernel's compile check failed. The errors:"
         grep -E "error:|undefined .*symbol|No rule to make|\*\*\*" "$log" |
-            sed -E "s#$src/##; s#$home/out(-arm64|-wasm)?/##" || tail -n 40 "$log"
+            sed -E "s#$src/##; s#$home/out(-tests|-arm64|-wasm)?/##" || tail -n 40 "$log"
     else
         say "compiled cleanly"
     fi
@@ -361,5 +369,5 @@ check() {
 case "${1:-}" in
     setup) shift; setup "$@" ;;
     check) shift; check "$@" ;;
-    *) echo "usage: kernel-toolchain.sh setup <worktree> <bare clone> | check <worktree> [--arch x86_64|arm64|wasm|all] [--all | <file>...]" >&2; exit 2 ;;
+    *) echo "usage: kernel-toolchain.sh setup <worktree> <bare clone> | check <worktree> [--arch x86_64|tests|arm64|wasm|all] [--all | <file>...]" >&2; exit 2 ;;
 esac
