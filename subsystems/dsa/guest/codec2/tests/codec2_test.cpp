@@ -437,12 +437,13 @@ TEST(fr26_a_failure_on_every_picture_is_logged_once_in_a_while) {
 }
 
 TEST(pr4_h264_and_hevc_let_in_more_packets_than_a_full_picture_buffer_holds) {
-    // Windows' H.264 decoder without low latency gives its first picture only once its
-    // picture buffer (16 pictures) is full. Declaring 8 let the framework send about 15
-    // packets and then wait for a picture that never came: a black intro video.
-    EXPECT_EQ(kMaxOutputDelay, 16u);
+    // A decoder may give the first picture only once its picture buffer (16 frames) is full.
+    // Declaring 8 let the framework send about 15 packets and then wait for a picture that
+    // never came: a black intro video. Each field of an interlaced H.264 frame may be a
+    // packet, so 16 frames are 32 of them; a field of HEVC is a picture of its own.
+    EXPECT_EQ(kMaxOutputDelay, 32u);
     EXPECT_EQ(outputDelay(Codec::H264), kMaxOutputDelay);
-    EXPECT_EQ(outputDelay(Codec::Hevc), kMaxOutputDelay);
+    EXPECT_EQ(outputDelay(Codec::Hevc), 16u);
     // Formats that never put a picture out of order keep the delay they had.
     EXPECT_EQ(outputDelay(Codec::Vp9), 8u);
     EXPECT_EQ(outputDelay(Codec::Av1), 8u);
