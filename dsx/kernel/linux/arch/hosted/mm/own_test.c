@@ -6,6 +6,11 @@
  * that is taken for a process alone keeps that. One that the kernel takes for something else says only
  * that it held nothing until then, and nothing at all once it is taken again: somebody may have written
  * there in between.
+ *
+ * nfr1_the_rest_of_a_piece_of_new_pages_goes_back_with_the_room_for_it
+ *
+ * What nobody took of a process's piece of new pages goes back to the allocator (hosted_room_ends()). Where the
+ * process was told of the piece it has room for each of those pages, and the host is to take that back.
  */
 
 #include <linux/gfp.h>
@@ -14,8 +19,10 @@
 #include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 
 #include <asm/host.h>
+#include <asm/own.h>
 
 #define MARKS	(HOSTED_PAGE_EMPTY | HOSTED_PAGE_UNWRITTEN)
 /* The page that was freed last is among the next few that are taken. */
@@ -78,6 +85,80 @@ static const char *marks(void)
 	return NULL;
 }
 
+#if defined(CONFIG_HOSTED_DOOR) && defined(CONFIG_HOSTED_LOCK_WAIT) && defined(CONFIG_HOSTED_X86_64)
+#define PIECE	16UL
+#define TAKEN	3UL
+
+static const struct hosted_host *real;
+static struct hosted_host watching;
+/* The piece's first byte, whose pages are said to be `had`'s, and those of them that the host took back. */
+static unsigned long piece, had, taken_back;
+
+static void watch_drop(unsigned long at, unsigned long pages)
+{
+	const struct hosted_owner *owner = &real->page_owners[at >> PAGE_SHIFT];
+
+	if (READ_ONCE(piece) && at >= piece && at < piece + PIECE * PAGE_SIZE && pages == 1 &&
+	    READ_ONCE(owner->space) == had)
+		set_bit((at - piece) >> PAGE_SHIFT, &taken_back);
+	real->page_drop(at, pages);
+}
+
+/* As if `mm` had taken the first pages of a piece. With `told` its process has room for all of it. */
+static const char *__init room_goes(struct mm_struct *mm, bool told)
+{
+	struct page *pages = alloc_pages(GFP_HIGHUSER_MOVABLE, ilog2(PIECE));
+	unsigned long at, wants = told ? GENMASK(PIECE - 1, TAKEN) : 0;
+
+	if (!pages)
+		return "no piece of memory";
+	split_page(pages, ilog2(PIECE));
+	mm->context.room = page_to_pfn(pages);
+	mm->context.room_left = PIECE - TAKEN;
+	mm->context.room_at = told ? page_to_pfn(pages) << PAGE_SHIFT : 0;
+	had = mm->context.space - 1;
+	taken_back = 0;
+	WRITE_ONCE(piece, page_to_pfn(pages) << PAGE_SHIFT);
+	hosted_room_ends(mm, false);
+	/* Once more, there is nothing left of it. */
+	hosted_room_ends(mm, false);
+	WRITE_ONCE(piece, 0);
+	for (at = 0; at < TAKEN; at++)
+		__free_page(pages + at);
+	if (mm->context.room_left)
+		return "a piece that went is still there";
+	if (READ_ONCE(taken_back) != wants)
+		return told ? "a process keeps room for pages that are nobody's" :
+			      "the host is asked for room that no process has";
+	return NULL;
+}
+
+static const char *__init rooms(void)
+{
+	struct mm_struct *mm = mm_alloc();
+	const char *wrong;
+
+	if (!mm || !mm->context.space) {
+		if (mm)
+			mmput(mm);
+		return "no address space";
+	}
+	real = hosted_host;
+	watching = *real;
+	watching.page_drop = watch_drop;
+	WRITE_ONCE(hosted_host, &watching);
+	wrong = room_goes(mm, true) ?: room_goes(mm, false);
+	WRITE_ONCE(hosted_host, real);
+	mmput(mm);
+	return wrong;
+}
+#else
+static const char *__init rooms(void)
+{
+	return NULL;
+}
+#endif
+
 static int __init own_test(void)
 {
 	const char *wrong;
@@ -88,6 +169,9 @@ static int __init own_test(void)
 	migrate_enable();
 	pr_info("hosted_marks: %s: %s\n", wrong ? "FAILED" : "PASSED",
 		wrong ?: "a page that was written is not taken for an empty one");
+	wrong = hosted_host->page_owners ? rooms() : NULL;
+	pr_info("hosted_room: %s: %s\n", wrong ? "FAILED" : "PASSED",
+		wrong ?: "what is left of a piece of new pages goes back, with the room for it");
 	return 0;
 }
 late_initcall_sync(own_test);

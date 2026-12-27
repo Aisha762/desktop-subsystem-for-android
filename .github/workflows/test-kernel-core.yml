@@ -2341,6 +2341,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # What nobody took of a process's piece of new pages goes back, with the room for it.
+          if ! grep -a "hosted_room: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "what is left of a piece of new pages did not go back" >&2
+            grep -a "hosted_room" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # The pages of a folio go to a program in one copy, as they went one by one.
           if ! grep -a "hosted_runs: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a copy of a folio's pages is not what a copy of each is" >&2
