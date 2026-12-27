@@ -69,6 +69,15 @@ says "$shared.1.txt" "$waits"
 says "$shared.1.txt" "hosted: the host has the kernel write what it holds and end"
 says "$shared.1.txt" "$clean"
 never "$shared.1.txt" "$left"
+# What lies over the ext4 stops first, so that nothing is written there which the ext4 does not take any more.
+says "$shared.1.txt" "hosted: nothing may write to the hosted_data on"
+says "$shared.1.txt" "hosted: nothing may write to the ext4 on"
+first=$(grep -aoE "hosted: nothing may write to the (hosted_data|ext4) on" "$shared.1.txt" | head -n 1)
+if [ "$first" != "hosted: nothing may write to the hosted_data on" ]; then
+  echo "the ext4 was read-only before what lies over it" >&2
+  exit 1
+fi
+never "$shared.1.txt" "WARNING: "
 
 printf '%s' "$DATA_KEY" | run "$shared.2.txt" "mounted"
 says "$shared.2.txt" "end: what was never synced was there"
