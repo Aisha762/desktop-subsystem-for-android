@@ -166,6 +166,18 @@ static inline struct data_inode *DI(struct inode *inode)
 	return container_of(inode, struct data_inode, vfs);
 }
 
+/*
+ * Whether `inode` is this file system's for ext4's `lower`, which has its number. One that goes has let go of
+ * ext4's before it is done (data_evict_inode()). It is found all the same, and who looks waits until it is gone:
+ * a second one for the file would lose what the first still puts away by the number.
+ */
+static inline bool data_is_over(struct inode *inode, const struct inode *lower)
+{
+	const struct inode *has = READ_ONCE(DI(inode)->lower);
+
+	return has ? has == lower : inode->i_ino == lower->i_ino;
+}
+
 static inline struct data_fs *FS(struct super_block *sb)
 {
 	return sb->s_fs_info;

@@ -231,7 +231,7 @@ void data_copy_attr(struct inode *inode)
 
 static int data_test(struct inode *inode, void *lower)
 {
-	return DI(inode)->lower == lower;
+	return data_is_over(inode, lower);
 }
 
 static int data_set(struct inode *inode, void *lower)
