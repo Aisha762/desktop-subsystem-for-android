@@ -148,6 +148,7 @@ pub fn dialog_request(text: &DialogText, within: Duration) -> fluent_dialog::Req
     fluent_dialog::Request {
         text,
         timeout: Some(within),
+        over: None,
     }
 }
 
