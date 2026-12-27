@@ -14,9 +14,10 @@
 //!
 //!   older own <minutes>
 //!
-//! It takes them out of its working set, at the lowest priority that memory has, and waits so many minutes at most,
-//! each of the two times, until Windows has put them away by itself. It says how many went where, as Windows tells
-//! it. Where memory is plentiful few or none go, and then what is read says nothing.
+//! It takes them out of its working set, at the lowest priority that memory has, and waits so many minutes, each of
+//! the two times, for Windows to put them away by itself. Windows does not say where a page of a section is that is in
+//! no working set, so each is timed as it is touched again: one that takes longer than 99 of 100 did that were in memory
+//! for certain was put away. Where memory is plentiful few or none are, and then what is read says nothing.
 //!
 //! What it finds does not make it fail.
 
@@ -40,9 +41,7 @@ mod probe {
         VirtualAlloc, VirtualFree, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         PAGE_READWRITE,
     };
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32EmptyWorkingSet, K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
-    };
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, ProcessMemoryPriority, SetProcessInformation,
@@ -185,69 +184,52 @@ mod probe {
     enum Leaves {
         /// By filling the computer's but for so many bytes.
         Fill(u64),
-        /// By waiting for so long at most.
+        /// By waiting for so long.
         Waits(Duration),
     }
 
-    /// Where the pages of a case are that this process does not have in its working set: in memory still, in the
-    /// paging file or what Windows compresses, or nowhere.
-    fn places(view: *const u8) -> [usize; 3] {
-        let mut pages: Vec<_> = (0..PAGES)
-            .map(|page| PSAPI_WORKING_SET_EX_INFORMATION {
-                VirtualAddress: view.wrapping_add(page * PAGE).cast_mut().cast(),
-                // SAFETY: plain bits, which the call writes.
-                VirtualAttributes: unsafe { std::mem::zeroed() },
-            })
-            .collect();
-        // SAFETY: room of the size that is said.
-        let told = unsafe {
-            K32QueryWorkingSetEx(
-                GetCurrentProcess(),
-                pages.as_mut_ptr().cast(),
-                size_of_val(&pages[..]) as u32,
-            )
+    /// How long the first touch of each page of a case takes, from `view` on.
+    fn touches(view: *const u8) -> Vec<Duration> {
+        let touch = |page: usize| {
+            let since = Instant::now();
+            // SAFETY: inside the case's part of the view.
+            unsafe { view.add(page * PAGE).read_volatile() };
+            since.elapsed()
         };
-        assert_ne!(told, 0, "{}", std::io::Error::last_os_error());
-        let mut found = [0; 3];
-        for page in pages {
-            // SAFETY: both views of the union are the same word.
-            let flags = unsafe { page.VirtualAttributes.Flags };
-            // The lowest bit says that the page is in the working set. Bits 22 and 23 say otherwise where it is.
-            found[match (flags & 1, flags >> 22 & 3) {
-                (0, 2) => 1,
-                (0, 0) => 2,
-                _ => 0,
-            }] += 1;
-        }
-        found
+        (0..PAGES).map(touch).collect()
     }
 
-    /// Has the pages leave memory, by which way that is, and says of each case where they are then.
-    fn leave(how: Leaves, view: *mut u8) {
-        let most = match how {
-            Leaves::Fill(leave) => return leave_memory(leave),
-            Leaves::Waits(most) => most,
-        };
-        let since = Instant::now();
-        let all = || {
-            CASES.map(|case| {
-                // SAFETY: inside the view.
-                places(unsafe { view.add(case as usize * PAGES * PAGE) })
-            })
-        };
-        loop {
-            // SAFETY: only the working set is emptied.
-            unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
-            if all().iter().all(|&[here, ..]| here == 0) || since.elapsed() >= most {
-                break;
+    /// Takes every page of this process out of its working set. What was in one stays in memory.
+    fn lets_go() {
+        // SAFETY: only the working set is emptied.
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    }
+
+    /// How long the touch of a page takes at most that is in memory and in no working set: all but one of a hundred
+    /// of those that begin at `view`, which were just written.
+    fn in_memory(view: *const u8) -> Duration {
+        lets_go();
+        let mut took = touches(view);
+        took.sort();
+        took[PAGES - PAGES / 100]
+    }
+
+    /// Has the pages leave memory, by which way that is.
+    fn leave(how: Leaves) {
+        match how {
+            Leaves::Fill(leave) => leave_memory(leave),
+            Leaves::Waits(long) => {
+                lets_go();
+                std::thread::sleep(long);
             }
-            // Nothing says that a page of another list than this process's went.
-            std::thread::sleep(Duration::from_secs(1));
         }
-        println!("after {:.0} s:", since.elapsed().as_secs_f32());
-        for (case, [here, away, nowhere]) in CASES.into_iter().zip(all()) {
-            println!("  {case:?}: {here} in memory, {away} put away, {nowhere} nowhere");
-        }
+    }
+
+    /// Touches each page of `case`, which begins at `view`, and says how many had left memory.
+    fn say_away(case: Case, view: *const u8, most: Duration) {
+        let took = touches(view);
+        let away = took.iter().filter(|&&took| took > most).count();
+        println!("{case:?}: {away} of {PAGES} pages took longer than {most:?}, as one in memory does at most");
     }
 
     pub fn main() {
@@ -295,9 +277,11 @@ mod probe {
         for at in 0..CASES.len() {
             write(of(one, at), 1);
         }
-        leave(how, one);
+        let most = in_memory(of(one, 0));
+        leave(how);
         for (at, case) in CASES.into_iter().enumerate() {
             let its = of(one, at);
+            say_away(case, its, most);
             match case {
                 Case::OtherView => write(of(other, at), 2),
                 Case::ZeroedFirst => write(its, 0),
@@ -323,8 +307,9 @@ mod probe {
                 _ => {}
             }
         }
-        leave(how, one);
+        leave(how);
         for (at, case) in CASES.into_iter().enumerate() {
+            say_away(case, of(one, at), most);
             println!("{case:?}: {}", said(read(of(one, at))));
         }
     }
