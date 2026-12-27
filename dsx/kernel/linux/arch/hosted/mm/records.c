@@ -71,7 +71,10 @@
  *   (__wrap___set_page_guard()), and as page blocks are isolated (commit_around());
  * - one of the pages of an allocation (hosted_records_ready()).
  *
- * Both write next to what the allocator writes at that moment, so it costs no memory and next to no
+ * Who comes to a page by its place, and not from the allocator's lists, asks whether it is inside a larger free
+ * block before it takes it for the first of one (hosted_records_inside()).
+ *
+ * The two write next to what the allocator writes at that moment, so it costs no memory and next to no
  * time. The checks that read the records of free pages (debugging, poisoning, clearing at alloc or
  * free) keep them instead.
  */
@@ -224,6 +227,28 @@ static bool block_there(unsigned long pfn)
 	/* What is there is read after this (bring()). */
 	smp_rmb();
 	return true;
+}
+
+/*
+ * The first page of a free block of 2^n pages is at a multiple of that, so there is one place to look at for each
+ * size. What is there is right also where it is itself inside a free block and its record says nothing: a block
+ * around it is of 2^n pages at least, or that page would be its first, and has `page` in it too.
+ */
+bool hosted_records_inside(struct page *page, unsigned int order)
+{
+	unsigned long pfn = page_to_pfn(page), first;
+	struct page *block;
+
+	while (++order < NR_PAGE_ORDERS) {
+		first = ALIGN_DOWN(pfn, 1UL << order);
+		/* The first record of a free block is always there. */
+		if (first == pfn || (there && first < covered && !test_bit(page_of(first), there)))
+			continue;
+		block = pfn_to_page(first);
+		if (PageBuddy(block) && buddy_order(block) >= order)
+			return true;
+	}
+	return false;
 }
 
 /*

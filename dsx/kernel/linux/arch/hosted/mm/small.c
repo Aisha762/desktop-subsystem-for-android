@@ -46,6 +46,7 @@
 
 #include <asm/host.h>
 #include <asm/own.h>
+#include <asm/records.h>
 #include <asm/refused.h>
 #include <asm/report.h>
 
@@ -232,6 +233,8 @@ static void tell_list(struct zone *zone, unsigned int order, int type)
 	while (left) {
 		count = take(zone, order, type, blocks, &left);
 		told = 0;
+		for (at = 0; at < count; at++)
+			hosted_used_goes(page_to_pfn(blocks[at]), order, "the pass of small blocks");
 		for (at = 0; at < count; at++)
 			if (!test_refuses(blocks[at]) &&
 			    hosted_host->memory_free(page_to_phys(blocks[at]), PAGE_SIZE << order))

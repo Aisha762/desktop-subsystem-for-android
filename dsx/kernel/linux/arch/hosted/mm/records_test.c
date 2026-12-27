@@ -139,6 +139,30 @@ static void __init older(struct page *page, unsigned long count)
 	}
 }
 
+/*
+ * Whether nobody gets a part of the free block of 2^`order` pages at `page` whose record says that a smaller block
+ * is free there. False too when the block is not free as a whole any more.
+ */
+static bool __init stays_whole(struct page *page, unsigned int order)
+{
+	struct zone *zone = page_zone(page);
+	unsigned long i;
+	bool whole;
+
+	spin_lock_irq(&zone->lock);
+	whole = PageBuddy(page) && buddy_order(page) == order;
+	if (whole) {
+		older(page, 1UL << order);
+		whole = !__isolate_free_page(page + 16, 3);
+		for (i = 1; i < 1UL << order; i++) {
+			memset(page + i, 0, sizeof(*page));
+			atomic_set(&page[i]._mapcount, -1);
+		}
+	}
+	spin_unlock_irq(&zone->lock);
+	return whole;
+}
+
 /* Whether the record of `page` says that nobody uses it. */
 static bool __init new_record(const struct page *page)
 {
@@ -330,6 +354,10 @@ static int __init records_test(void)
 	if (!owners_come_and_go(page, order))
 		failed = true;
 	__free_pages(page, order);
+	if (!stays_whole(page, order)) {
+		pr_info("hosted_memory: a part of a free block was taken for a free one\n");
+		failed = true;
+	}
 	/* Most of the memory was never used, and a walk is kept from its records. */
 	kept = walk();
 	if (kept < max_pfn / pageblock_nr_pages / 2)

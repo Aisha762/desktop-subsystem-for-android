@@ -145,6 +145,7 @@ static int give_back(struct page_reporting_dev_info *info, struct scatterlist *l
 	hold_first(list, count);
 	/* Pages the host kept are offered again when more are freed. */
 	for_each_sg(list, one, count, at) {
+		hosted_used_goes(page_to_pfn(sg_page(one)), get_order(one->length), "reporting");
 		if (!hosted_host->memory_free(sg_phys(one), one->length))
 			break;
 		hosted_records_give_back(sg_page(one), get_order(one->length));
@@ -190,8 +191,12 @@ void __wrap___putback_isolated_page(struct page *page, unsigned int order, int m
 
 int __wrap___isolate_free_page(struct page *page, unsigned int order)
 {
-	int pages = __real___isolate_free_page(page, order);
+	int pages;
 
+	/* Reporting has it from the allocator's lists. Others look at each page of a piece or a block of pages. */
+	if (!reporting_now() && hosted_records_inside(page, order))
+		return 0;
+	pages = __real___isolate_free_page(page, order);
 	if (pages && reporting_now())
 		atomic_long_add(pages, &held);
 	else if (pages)

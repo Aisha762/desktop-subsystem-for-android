@@ -21,6 +21,11 @@ static inline unsigned long hosted_records_again(void)
 static inline void hosted_records_ready(struct page *page, unsigned int order)
 {
 }
+
+static inline bool hosted_records_inside(struct page *page, unsigned int order)
+{
+	return false;
+}
 #else
 int hosted_records_start(unsigned long pages);
 int hosted_records_later(unsigned long start, unsigned long end);
@@ -31,9 +36,35 @@ void hosted_records_put_back(struct page *page);
 long hosted_records_give_back(struct page *page, unsigned int order);
 unsigned long hosted_records_there(void);
 void hosted_records_ready(struct page *page, unsigned int order);
+/*
+ * Whether `page`, whose record says that a free block of 2^`order` pages begins there, is inside a larger free
+ * block: then its record says nothing. The zone's lock is held.
+ */
+bool hosted_records_inside(struct page *page, unsigned int order);
 unsigned long hosted_records_test_missing(void);
 /* Whether free blocks do not count as free, as the host has no memory for their records. */
 bool hosted_records_test_withheld(void);
+#endif
+
+#ifdef CONFIG_HOSTED_TEST_PAGES_USED
+/* There are `count` pages (mm/used.c). */
+void hosted_used_start(unsigned long count);
+/* The 2^`order` pages at `page` are used from here on, or no more. */
+void hosted_used(struct page *page, unsigned int order, bool is);
+/* The host is about to have the memory of the 2^`order` pages from `pfn`, as `whose` says that they are free. */
+void hosted_used_goes(unsigned long pfn, unsigned int order, const char *whose);
+#else
+static inline void hosted_used_start(unsigned long count)
+{
+}
+
+static inline void hosted_used(struct page *page, unsigned int order, bool is)
+{
+}
+
+static inline void hosted_used_goes(unsigned long pfn, unsigned int order, const char *whose)
+{
+}
 #endif
 
 /* The bytes of the tables the kernel made at its start for all its memory. Gone after it. */
