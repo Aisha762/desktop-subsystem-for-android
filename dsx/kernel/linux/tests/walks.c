@@ -231,6 +231,39 @@ static void in_order(void)
 	say(" KiB were there before they were used\n");
 }
 
+/*
+ * A thread fills the 256 KiB that it was handed, as one of ART's does, and there is a touch somewhere else after
+ * each page. It is known as a walk all the same, and more comes with a page long before the end of it.
+ */
+static void short_and_among_others(void)
+{
+	word part = 256 * 1024 / PAGE, parts = 8, which, at, more = 0;
+	char *pages = map(part * parts), *others = map(part * parts * 3);
+
+	for (which = 0; which < parts; which++) {
+		/* Not one behind the other, or they would be one long walk. */
+		char *own = pages + (parts - 1 - which) * part * PAGE;
+
+		for (at = 0; at < part; at++) {
+			word is;
+
+			writes(own, at, at + 1);
+			writes(others, (which * part + at) * 3, (which * part + at) * 3 + 1);
+			is = there(own, part);
+			if (is < at + 1 || is - at - 1 > (at + 1) / 4)
+				fail("a short walk brought more than it may");
+			more += is > at + 1;
+		}
+		has(own, 0, part, 1, "a short walk's pages hold something else");
+	}
+	if (!more)
+		fail("a short walk among other touches brought nothing");
+	if (there(others, part * parts * 3) != part * parts)
+		fail("touches here and there beside a walk grew");
+	unmap(pages, part * parts);
+	unmap(others, part * parts * 3);
+}
+
 /* Pages that are not beside each other, forwards and backwards, and at each end of what a step may be. */
 static void here_and_there(void)
 {
@@ -618,6 +651,7 @@ void begin(void)
 
 	must(call(MOUNT, (long)"proc", (long)"/proc", (long)"proc", 0, 0, 0), "no /proc");
 	in_order();
+	short_and_among_others();
 	here_and_there();
 	starts_anew();
 	after_the_kernels();
