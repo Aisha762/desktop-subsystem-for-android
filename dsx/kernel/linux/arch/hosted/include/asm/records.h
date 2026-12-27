@@ -38,6 +38,11 @@ bool hosted_records_commit(unsigned long pfn, unsigned long count);
 unsigned long hosted_records_again(void);
 void hosted_records_unused_told(void);
 void hosted_records_put_back(struct page *page, unsigned int order);
+bool hosted_records_go_under_lock(unsigned int order);
+/* Before a round of reports: it tells of the blocks again whose records had to stay (mm/records.c). */
+void hosted_records_tell_again(void);
+/* Whether that has something to do. */
+bool hosted_records_stayed(void);
 void hosted_records_taken(struct page *page, unsigned int order);
 void hosted_records_emptied(unsigned long *calls, unsigned long *ns, unsigned long *longest);
 long hosted_records_give_back(struct page *page, unsigned int order);
@@ -49,6 +54,7 @@ void hosted_records_ready(struct page *page, unsigned int order);
  */
 bool hosted_records_inside(struct page *page, unsigned int order);
 unsigned long hosted_records_test_missing(void);
+bool hosted_records_test_walk(struct page *page);
 /* Whether free blocks do not count as free, as the host has no memory for their records. */
 bool hosted_records_test_withheld(void);
 #endif
