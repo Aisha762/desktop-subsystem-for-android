@@ -154,6 +154,7 @@ static const char *const queue_names[HOSTED_SPENT_QUEUES] = {
 	[HOSTED_SPENT_QUEUED_NEW]	 = "new pages",
 	[HOSTED_SPENT_QUEUED_BEHIND]	 = "new ones that the kernel's memory held something of",
 	[HOSTED_SPENT_QUEUED_AGAIN]	 = "its own once more",
+	[HOSTED_SPENT_QUEUED_AT_ONCE]	 = "and of all these put in the program's tables at once",
 	[HOSTED_SPENT_QUEUE_CLOSED]	 = "the queue was closed",
 	[HOSTED_SPENT_QUEUE_FULL]	 = "it was full",
 	[HOSTED_SPENT_QUEUE_BEHIND_FULL] = "too many held something",
@@ -225,6 +226,11 @@ static void say_touched(char *line)
 void hosted_spent_page_goes(bool behind)
 {
 	this_cpu_inc(queued[behind ? HOSTED_SPENT_QUEUED_BEHIND : HOSTED_SPENT_QUEUED_NEW]);
+}
+
+void hosted_spent_at_once(unsigned long pages)
+{
+	this_cpu_add(queued[HOSTED_SPENT_QUEUED_AT_ONCE], pages);
 }
 
 void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space, unsigned long guest,

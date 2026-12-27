@@ -102,6 +102,8 @@ enum hosted_spent_queue {
 	HOSTED_SPENT_QUEUED_NEW,
 	HOSTED_SPENT_QUEUED_BEHIND,
 	HOSTED_SPENT_QUEUED_AGAIN,
+	/* Of all these, those that the kernel put into the program's tables itself: nobody left for them. */
+	HOSTED_SPENT_QUEUED_AT_ONCE,
 	/* The kernel's code may put nothing there now, or there is no room. */
 	HOSTED_SPENT_QUEUE_CLOSED,
 	HOSTED_SPENT_QUEUE_FULL,
@@ -125,6 +127,8 @@ struct hosted_queue;
  */
 void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space, unsigned long guest,
 			 unsigned long pages, unsigned long at, unsigned long done);
+/* `pages` of those are in the program's tables already. */
+void hosted_spent_at_once(unsigned long pages);
 /* In mm/own.c: why the page at `at` does not go to the process of `space` at `guest`. */
 enum hosted_spent_queue hosted_spent_owner(unsigned long at, unsigned long space, unsigned long guest);
 /* In mm/own.c, and before a page goes: whether the kernel's memory may hold something at its place. */
@@ -197,6 +201,10 @@ void hosted_spent_say(void);
 static inline void hosted_spent_queued(const struct hosted_queue *queue, unsigned long space,
 				       unsigned long guest, unsigned long pages, unsigned long at,
 				       unsigned long done)
+{
+}
+
+static inline void hosted_spent_at_once(unsigned long pages)
 {
 }
 

@@ -472,6 +472,7 @@ static void let_go(struct mm_struct *mm)
 	struct hosted_walks *walks = READ_ONCE(mm->context.walks);
 	unsigned int at;
 
+	hosted_room_ends(mm, false);
 	if (!walks || mmap_read_lock_killable(mm))
 		return;
 	for (at = 0; at < ARRAY_SIZE(walks->walks); at++) {
@@ -571,6 +572,10 @@ void hosted_walks_rest(struct mm_struct *mm)
 	struct hosted_walks *walks = READ_ONCE(mm->context.walks);
 	unsigned int at;
 
+	if (READ_ONCE(mm->context.room_left)) {
+		queue_work(system_unbound_wq, &resting);
+		return;
+	}
 	/* Most have nothing to let go of. What is about to come is the next word's. */
 	for (at = 0; walks && at < ARRAY_SIZE(walks->walks); at++) {
 		if (READ_ONCE(walks->walks[at].next) != READ_ONCE(walks->walks[at].unused)) {

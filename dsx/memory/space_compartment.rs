@@ -29,7 +29,7 @@ use crate::own::Own;
 use crate::refusal::is_refusal;
 #[cfg(windows)]
 use crate::Changes;
-use crate::{Pool, PAGE, VIEW};
+use crate::{Pool, PAGE, VIEW, WHOLE};
 use std::borrow::Borrow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -550,6 +550,14 @@ impl AddressSpace {
                         },
                     )?;
                 }
+                Change::Noted {
+                    guest,
+                    pages,
+                    own,
+                    access,
+                    ..
+                } => self.note(to, guest, (pages, own), access),
+                Change::Whole { guest, own, .. } => self.make_whole(to, guest, own)?,
                 Change::Bring {
                     guest,
                     pages,
@@ -868,6 +876,68 @@ impl AddressSpace {
                 (was.from, run.from) != (Source::Pool, Source::Pool) || moved(*from, was)
             });
             self.leave(to, gone)?;
+        }
+        Ok(())
+    }
+
+    /// Knows from now on of `pages` pages of the process's own, from `at` of its memory, that the kernel's
+    /// code attached at `guest`.
+    fn note<T: Attach>(
+        &mut self,
+        to: &T,
+        guest: u64,
+        (pages, at): (u64, u64),
+        access: crate::Access,
+    ) {
+        let from = Source::Own;
+        let run = Run {
+            pages,
+            from,
+            at,
+            access,
+        };
+        self.runs.add(guest, run);
+        to.noted(guest, pages * PAGE);
+    }
+
+    /// Notes what the kernel's code attached and the process has not heard of yet, of the changes that nobody
+    /// applies any more: what is attached is all to be detached.
+    #[cfg(windows)]
+    pub fn note_left<T: Attach>(&mut self, to: &T, change: &Change) {
+        if let Change::Noted {
+            guest,
+            pages,
+            own,
+            access,
+            ..
+        } = *change
+        {
+            change.check(self.pool.len());
+            self.note(to, guest, (pages, own), access);
+        }
+    }
+
+    /// Has the host promise memory for the piece that the process's own page at `at` is in, which is at
+    /// `guest`, and says so there. Where that page is not there, or the host has none to promise, the kernel
+    /// goes on having each page put there.
+    fn make_whole<T: Attach>(&mut self, to: &T, guest: u64, at: u64) -> Result<(), T::Error> {
+        let there = |(_, run): &(u64, Run)| run.from == Source::Own && run.at == at;
+        if !self.attached(guest, 1).first().is_some_and(there) {
+            return Ok(());
+        }
+        // As for any page that comes to be there ([`AddressSpace::put`]).
+        if self.dropped {
+            self.settle(to)?;
+        }
+        let first = at - at % WHOLE;
+        let len = WHOLE.min(self.pool.len() - first);
+        let own = self.own_pages()?;
+        match to.host(Step::Make, || own.have(first, len)) {
+            Err(why) if is_refusal(&why) => {}
+            done => {
+                done?;
+                to.has_room(guest);
+            }
         }
         Ok(())
     }

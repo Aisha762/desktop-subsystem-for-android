@@ -524,6 +524,10 @@ impl AddressSpace {
                 Change::Copy { at, from } => self.copy_own(at, from)?,
                 // Every page of the pool is reached through the pool's file: there are no pieces.
                 Change::Give { .. } | Change::Take { .. } => {}
+                // No code of the kernel's runs beside the program here.
+                Change::Noted { .. } | Change::Whole { .. } => {
+                    return Err(ErrorKind::InvalidData.into())
+                }
             }
         }
         // The kernel's process looks for it on the shelf from here on.

@@ -120,6 +120,11 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 	mm->context.devices_due = false;
 	mm->context.device_holds = false;
 	INIT_LIST_HEAD(&mm->context.pieces);
+	spin_lock_init(&mm->context.room_lock);
+	mm->context.room = 0;
+	mm->context.room_left = 0;
+	mm->context.room_at = 0;
+	mm->context.room_guest = 0;
 	mm->context.held = NULL;
 	mm->context.walks = NULL;
 	mm->context.passes = NULL;
@@ -324,6 +329,7 @@ static void space_over(struct mm_struct *mm)
 		return;
 	hosted_held_end(mm);
 	hosted_own_pieces_end(mm);
+	hosted_room_ends(mm, true);
 	hosted_pass_end(mm);
 	/* A call to the process that ends only now holds the address space, and tells nothing (mm/state.c). */
 	spin_lock(&mm->context.telling);

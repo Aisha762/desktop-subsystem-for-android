@@ -603,6 +603,8 @@ impl Process {
         self.next_queue(&none);
         let old = std::mem::replace(&mut memory.1, none);
         for change in old.take() {
+            // What the kernel's code attached goes with all the rest.
+            memory.0.note_left(&*self.compartment, &change);
             // It was made for this process, which never came to take it.
             if let Change::Give { handle, .. } = change {
                 // SAFETY: the kernel's process made the handle for this process alone, and only the

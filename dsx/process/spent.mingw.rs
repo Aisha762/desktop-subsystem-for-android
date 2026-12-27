@@ -632,6 +632,14 @@ impl Attach for Timed<'_> {
         self.count(2, || Attach::settle_after(self.to, asked))
     }
 
+    fn noted(&self, guest: u64, len: u64) {
+        self.to.noted(guest, len);
+    }
+
+    fn has_room(&self, guest: u64) {
+        self.to.has_room(guest);
+    }
+
     fn release(&self, memory: Memory) -> Result<(), Self::Error> {
         self.count(3, || Attach::release(self.to, memory))
     }

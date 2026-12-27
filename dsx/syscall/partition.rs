@@ -936,6 +936,21 @@ impl<H: Hypervisor> Compartment<H> {
         tables.take(guest, guest + len, |_| *stale = true);
     }
 
+    /// The kernel's code wrote the entries of the `len` bytes at `guest` into the tables itself.
+    pub fn noted(&self, guest: u64, len: u64) {
+        let mut ways = self.ways();
+        ways.show();
+        ways.tables.noted(guest, len / PAGE);
+    }
+
+    /// The kernel's code may attach others of the piece that the page at `guest` is in, as that one is
+    /// ([`Tables::has_room`]).
+    pub fn has_room(&self, guest: u64) {
+        let mut ways = self.ways();
+        ways.show();
+        ways.tables.has_room(guest);
+    }
+
     /// Returns once no thread reaches what was detached or replaced before. One that runs its
     /// code is taken out for it, and goes on. What was attached before is taken up by now.
     pub fn settle(&self) -> Result<(), Error> {

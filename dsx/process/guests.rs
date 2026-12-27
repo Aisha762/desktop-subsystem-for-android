@@ -3716,6 +3716,8 @@ impl<H: Host> Space<H> {
             // The page that is copied is not written before, either.
             Change::Copy { at: to, from } => to == at || from == at,
             Change::ReadOnly { .. } | Change::Give { .. } | Change::Take { .. } => false,
+            // It is where it is to be: only the process has yet to hear of it.
+            Change::Noted { .. } | Change::Whole { .. } => false,
         };
         (self.late.iter()).any(|&change| moves(change))
             || (self.queue.iter()).any(|queue| queue.waiting(known).any(moves))

@@ -404,6 +404,62 @@ fn nfr1_words_are_read_only_from_pages_of_its_own_that_may_be_read() {
     }
 }
 
+/// The kernel's code attaches further pages of a piece by itself once the process has room for all of it. The
+/// process hears of them later, and takes them away as any other.
+#[test]
+fn nfr4_a_page_that_the_kernels_code_attached_is_the_processs_as_any_other() {
+    let (_pool, mut space, code) = space();
+    let whole = |guest: u64, at: u64| Change::Whole {
+        guest,
+        at: at * PAGE,
+        own: at * PAGE,
+    };
+    space
+        .apply(&code, [own(AT, 1, 1, Access::READ_WRITE), whole(AT, 1)])
+        .unwrap();
+    code.write(AT, 7);
+    // As the kernel's code does: the page two further on in the piece, at another address.
+    let there = AT + 9 * PAGE;
+    let place = code.0.borrow()[&AT].0 + 2 * PAGE as usize;
+    code.0
+        .borrow_mut()
+        .insert(there, (place, Access::READ_WRITE));
+    assert_eq!(code.read(there), 0, "a new page is zeros");
+    code.write(there, 9);
+    let noted = Change::Noted {
+        guest: there,
+        pages: 1,
+        at: 3 * PAGE,
+        own: 3 * PAGE,
+        access: Access::READ_WRITE,
+    };
+    let forked = Change::ReadOnly {
+        guest: there,
+        pages: 1,
+    };
+    space.apply(&code, [noted, forked]).unwrap();
+    assert_eq!(code.0.borrow()[&there], (place, Access::READ));
+    assert_eq!((code.read(AT), code.read(there)), (7, 9));
+
+    // It goes, and the page comes anew.
+    let gone = [
+        Change::Unmap {
+            guest: there,
+            pages: 1,
+        },
+        Change::Drop {
+            pages: 1,
+            at: 3 * PAGE,
+            own: 3 * PAGE,
+        },
+        own(there, 1, 3, Access::READ_WRITE),
+    ];
+    space.apply(&code, gone).unwrap();
+    assert_eq!(code.read(there), 0);
+    // There is no room to speak of where the page is not.
+    space.apply(&code, [whole(AT + 4 * PAGE, 1)]).unwrap();
+}
+
 /// The process copies a page of its own among the changes: the copy has what the page held then,
 /// whatever becomes of the page after, and no thread that could still write to either is left to.
 #[test]

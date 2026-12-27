@@ -26,6 +26,8 @@ typedef unsigned long word;
 #define EFAULT 14
 #define SIGCHLD 17
 #define AT_CWD (-100)
+/* CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM and CHILD_CLEARTID */
+#define THREAD 0x250f00
 #define SECOND 1000000000UL
 
 /* What a walk may bring that is not used: a quarter of what was written, and no more than this. */
@@ -37,7 +39,7 @@ typedef unsigned long word;
 
 enum { READ = 0, WRITE = 1, CLOSE = 3, MMAP = 9, MPROTECT = 10, MUNMAP = 11, PREAD = 17, PWRITE = 18, SCHED_YIELD = 24,
        MADVISE = 28, CLONE = 56, WAIT = 61, FTRUNCATE = 77, MOUNT = 165, REBOOT = 169,
-       CLOCK_GETTIME = 228, EXIT_ALL = 231, OPENAT = 257, MEMFD = 319, IOCTL = 16, USERFAULTFD = 323 };
+       CLOCK_GETTIME = 228, EXIT_ALL = 231, OPENAT = 257, MEMFD = 319, IOCTL = 16, USERFAULTFD = 323, EXIT = 60 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -59,13 +61,26 @@ __asm__(
 "	movq %rsp, %rdi\n"
 "	andq $-16, %rsp\n"
 "	call begin\n"
-"	ud2\n");
+"	ud2\n"
+"	.globl thread\n"
+"thread:	movq %rdx, %r10\n"
+"	xorl %edx, %edx\n"
+"	xorl %r8d, %r8d\n"
+"	movl $56, %eax\n"
+"	syscall\n"
+"	testq %rax, %rax\n"
+"	jnz 1f\n"
+"	xorl %ebp, %ebp\n"
+"	movq (%rsp), %rdi\n"
+"	call thread_runs\n"
+"	ud2\n"
+"1:	ret\n");
 
 #elif defined(__aarch64__)
 
 enum { MOUNT = 40, FTRUNCATE = 46, OPENAT = 56, CLOSE = 57, READ = 63, WRITE = 64, PREAD = 67, PWRITE = 68, EXIT_ALL = 94,
        CLOCK_GETTIME = 113, SCHED_YIELD = 124, REBOOT = 142, MUNMAP = 215, CLONE = 220, MMAP = 222,
-       MPROTECT = 226, MADVISE = 233, WAIT = 260, MEMFD = 279, IOCTL = 29, USERFAULTFD = 282 };
+       MPROTECT = 226, MADVISE = 233, WAIT = 260, MEMFD = 279, IOCTL = 29, USERFAULTFD = 282, EXIT = 93 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -88,7 +103,19 @@ __asm__(
 "_start:	mov x29, #0\n"
 "	mov x0, sp\n"
 "	bl begin\n"
-"	brk #1\n");
+"	brk #1\n"
+"	.globl thread\n"
+"thread:	mov x4, x2\n"
+"	mov x2, #0\n"
+"	mov x3, #0\n"
+"	mov x8, #220\n"
+"	svc #0\n"
+"	cbnz x0, 1f\n"
+"	mov x29, #0\n"
+"	ldr x0, [sp]\n"
+"	bl thread_runs\n"
+"	brk #1\n"
+"1:	ret\n");
 
 #else
 #error "this processor has no calls here"
@@ -476,6 +503,115 @@ static void fills_pages(void)
 	unmap(one, 1);
 }
 
+/* Writes the pages from the last to the first, so that no walk brings one, and looks at each before. */
+static void writes_back(char *pages, word from, word to)
+{
+	while (to-- > from) {
+		has(pages, to, to + 1, 0, "a page that is touched alone is not zeros");
+		writes(pages, to, to + 1);
+	}
+}
+
+/*
+ * Pages that come one at a time, each to a place that has nothing to do with the one before: beside others
+ * that go, that may not be written, that a child has as well, and that a child had when it ended.
+ */
+static void one_at_a_time(void)
+{
+	word all = 700, round, at;
+	char *one = map(all), *other = map(all);
+
+	writes_back(one, 0, all);
+	for (at = all; at--;) {
+		writes_back(other, at, at + 1);
+		if (at % 5 == 0) {
+			must(call(MADVISE, (long)(one + at * PAGE), PAGE, NOT_NEEDED, 0, 0, 0), "madvise");
+			writes_back(one, at, at + 1);
+		}
+		if (at % 7 == 0) {
+			must(call(MPROTECT, (long)(other + at * PAGE), PAGE, READ_ONLY, 0, 0, 0), "mprotect");
+			must(call(MPROTECT, (long)(other + at * PAGE), PAGE, READ_WRITE, 0, 0, 0), "mprotect");
+			writes(other, at, at + 1);
+		}
+	}
+	has(one, 0, all, 1, "pages that came one at a time");
+	has(other, 0, all, 1, "pages that came one at a time beside others");
+	unmap(other, all);
+	for (round = 0; round < 20; round++) {
+		int status = -1;
+		long made = must(call(CLONE, SIGCHLD, 0, 0, 0, 0, 0), "no child");
+
+		other = map(all);
+		if (!made) {
+			writes_back(other, 0, 100 + round);
+			writes(one, round, round + 9);
+			has(one, 0, all, 1, "what a child has of its maker's");
+			end(0);
+		}
+		writes_back(other, 0, 50 + round);
+		if (call(WAIT, made, (long)&status, 0, 0, 0, 0) != made || status)
+			fail("a child whose pages came one at a time");
+		has(other, 0, 50 + round, 1, "pages that came while a child was there");
+		unmap(other, all);
+	}
+	has(one, 0, all, 1, "pages that children had as well");
+	unmap(one, all);
+}
+
+/* A thread that has pages come one at a time and go again, while others of the program do the same. */
+struct worker {
+	unsigned int number;
+	word done;
+};
+
+long thread(long flags, void *stack, unsigned int *number);
+void thread_runs(struct worker *worker);
+void thread_runs(struct worker *worker)
+{
+	word all = 96, round;
+
+	for (round = 0; round < 300; round++) {
+		char *pages = map(all);
+
+		writes_back(pages, 0, all);
+		unmap(pages + 32 * PAGE, 32);
+		has(pages, 0, 32, 1, "pages before those that went, beside other threads");
+		/* These are other pages, wherever they were. */
+		if (call(MMAP, (long)(pages + 32 * PAGE), 32 * PAGE, READ_WRITE, MAP_THERE, -1, 0) !=
+		    (long)(pages + 32 * PAGE))
+			fail("mmap where something was");
+		writes_back(pages, 32, 64);
+		has(pages, 0, all, 1, "pages that came beside other threads");
+		unmap(pages, all);
+	}
+	__atomic_store_n(&worker->done, 1, __ATOMIC_RELEASE);
+	for (;;)
+		call(EXIT, 0, 0, 0, 0, 0, 0);
+}
+
+static void beside_other_threads(void)
+{
+	static struct worker workers[4];
+	word stack = 8, count = sizeof(workers) / sizeof(workers[0]), at;
+	char *stacks = map(count * stack);
+
+	for (at = 0; at < count; at++) {
+		word *top = (word *)(stacks + (at + 1) * stack * PAGE - 64);
+
+		workers[at].number = 1;
+		*top = (word)&workers[at];
+		must(thread(THREAD, top, &workers[at].number), "clone");
+	}
+	for (at = 0; at < count; at++) {
+		/* The kernel writes 0 there once the thread is over, and its stack with it. */
+		while (__atomic_load_n(&workers[at].number, __ATOMIC_ACQUIRE))
+			call(SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+		if (!workers[at].done)
+			fail("a thread ended early");
+	}
+	unmap(stacks, count * stack);
+}
+
 /* A child and its maker each write to pages that a walk brought, also to some that nobody used. */
 static void forks(void)
 {
@@ -642,6 +778,8 @@ static void rests(void)
 	writes(pages, used, all);
 	has(pages, 0, all, 1, "a walk after a rest");
 	unmap(pages, all);
+	/* So does what came one at a time, whose piece went with the rest. */
+	one_at_a_time();
 }
 
 void begin(void);
@@ -658,6 +796,8 @@ void begin(void)
 	keeps_its_own();
 	fills_pages();
 	forks();
+	one_at_a_time();
+	beside_other_threads();
 	parts();
 	reads_a_file();
 	maps_a_file();
