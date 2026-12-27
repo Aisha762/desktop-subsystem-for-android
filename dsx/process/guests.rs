@@ -8998,6 +8998,10 @@ mod tests {
                     inside: None,
                     end: None,
                     door: 0,
+                    narrow: None,
+                    tagged: None,
+                    telling: None,
+                    copies: Vec::new(),
                 };
                 let thread = guests.held().add(space, Arc::new(Mutex::new(known)));
                 let answers = [
