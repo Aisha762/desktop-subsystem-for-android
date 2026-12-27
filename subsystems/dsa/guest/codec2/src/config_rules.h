@@ -14,25 +14,26 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 
+#include "dsx_video_held.h"
 #include "video_messages.h"
 
 namespace dsa::codec2 {
 
-// The most pictures any decoder holds before its first comes out: a full H.264 or HEVC
-// picture buffer (MaxDpbFrames, sps_max_dec_pic_buffering) is at most 16.
-inline constexpr uint32_t kMaxOutputDelay = 16;
+// The most packets any decoder holds before its first picture comes out.
+inline constexpr uint32_t kMaxOutputDelay = std::max(
+    {dsx::kMostHeldH264, dsx::kMostHeldHevc, dsx::kMostHeldVp9, dsx::kMostHeldAv1});
 
-// The output delay a decoder for `codec` declares: the pictures the host's decoder may hold
-// before the first comes out. The framework keeps only about that many packets, plus a few,
+// The output delay a decoder for `codec` declares: the packets the host's decoder may hold
+// before the first picture comes out, which the host counts by as well (dsx_video_held.h). The framework keeps only about that many packets, plus a few,
 // in flight while no picture has come back, and the app sends its next packet only when one
 // does. A decoder that holds more pictures than the framework lets in therefore never gives
-// one, and the video stays black: Windows' H.264 decoder, when it does not take low latency,
-// holds a full picture buffer (16 for most streams), while a delay of 8 let in about 15
-// packets. H.264 and HEVC declare the full buffer, so a stream plays whatever its decoder
-// holds; the framework only allows that many in flight and allocates no buffer for it. VP9
-// and AV1 put no picture out of order, and keep 8.
+// one, and the video stays black: an H.264 decoder may hold a full picture buffer (16 for most
+// streams) of a stream that does not say how much it reorders, while a delay of 8 let in about
+// 15 packets, and 16 too few of an interlaced one, whose fields may each be a packet. The
+// framework only allows that many in flight and allocates no buffer for it.
 uint32_t outputDelay(Codec codec);
 
 // HAL_PIXEL_FORMAT_YCBCR_420_888: flexible YUV 4:2:0, what the decoders output.

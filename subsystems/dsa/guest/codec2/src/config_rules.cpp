@@ -16,13 +16,15 @@ bool acceptPixelFormat(uint32_t requested, uint32_t* kept) {
 uint32_t outputDelay(Codec codec) {
     switch (codec) {
         case Codec::H264:
+            return dsx::kMostHeldH264;
         case Codec::Hevc:
-            return kMaxOutputDelay;
+            return dsx::kMostHeldHevc;
         case Codec::Vp9:
+            return dsx::kMostHeldVp9;
         case Codec::Av1:
             break;
     }
-    return 8;
+    return dsx::kMostHeldAv1;
 }
 
 }  // namespace dsa::codec2
