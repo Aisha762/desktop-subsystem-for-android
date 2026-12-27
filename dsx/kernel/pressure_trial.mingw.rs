@@ -11,13 +11,14 @@
 //! With `older` as a third word a page of the kernel's records of its pages that is given back does not read as
 //! zeros or as it was last, but as it was at some shortage before. Windows says that what is in discarded memory
 //! is undefined. A page that it wrote to its paging file earlier and that changed since may read as that then.
+//! Free pages of less than 64 KiB together that were given back have a pattern in every word.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use dsx_memory::{Window, PAGE};
+use dsx_memory::{Pool, Window, PAGE, VIEW};
 use windows_sys::Win32::System::ProcessStatus::{
     K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
 };
@@ -217,6 +218,23 @@ pub(crate) fn given_back(address: u64, len: u64) {
             unsafe { &*(page as *const AtomicU64).add(at) }.store(*word, Ordering::Relaxed);
         }
         PUT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The `len` bytes from byte `at` of the kernel's memory were given back. Those of a part of it that is there
+/// still are of any contents then, and with `older` they are of some that nothing can go by.
+pub(crate) fn memory_given_back(memory: &Pool, at: u64, len: u64) {
+    if !OLDER.load(Ordering::Acquire) || memory.piece(at).is_none() {
+        return;
+    }
+    // A run of less than a piece is in one: what is given back is a block of the allocator's.
+    if len >= VIEW {
+        return;
+    }
+    for word in (at..at + len).step_by(8) {
+        // SAFETY: the kernel's memory, whose piece is there, and nobody uses it before this returns.
+        unsafe { &*memory.address(word).cast::<AtomicU64>() }
+            .store(0x5a5a_5a5a_5a5a_5a5a, Ordering::Relaxed);
     }
 }
 

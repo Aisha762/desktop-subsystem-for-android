@@ -2549,12 +2549,10 @@ jobs:
           grep -a "pressure: told" "$RUNNER_TEMP/guest-1.txt" | tail -n 2
           exit $failed
 
-      # The same, and what the kernel gave back of the records of its pages reads as it was some time before.
-      # Whether Windows does that is what `older` above asks. What the kernel makes of it is said and fails
-      # nothing here.
+      # The same, and what the kernel gave back of the records of its pages reads as it was some time before:
+      # what is in discarded memory is undefined, and the kernel goes by nothing in it.
       - name: Have the records that were given back read as they were earlier
         if: ${{ !cancelled() }}
-        continue-on-error: true
         working-directory: dsx
         env:
           ECHO_PIPE: '\\.\pipe\dsx.test.echo'

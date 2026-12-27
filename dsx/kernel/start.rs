@@ -2957,6 +2957,8 @@ fn memory_free(at: u64, len: u64) -> u64 {
         if let Some(spaces) = spaces() {
             spaces.pieces_gone(&gone);
         }
+        #[cfg(feature = "counts")]
+        crate::pressure::trial::memory_given_back(&mapped.memory, at, len);
         1
     }
     #[cfg(target_os = "macos")]
