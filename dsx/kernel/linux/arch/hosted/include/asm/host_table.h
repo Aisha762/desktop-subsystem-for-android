@@ -1412,6 +1412,13 @@ struct hosted_host {
 	 */
 	long (*file_comes)(unsigned long open);
 	long (*file_ready)(unsigned long open, unsigned long at, unsigned long length, unsigned long *asked);
+	/*
+	 * Writes at `text` what is known of the page that the program of `space` has at `address` and the kernel at
+	 * byte `at` of its memory: where the host has it, and what was done to it last, the newest at the end. How
+	 * many bytes, `capacity` at most. For a test that finds a page without what a program wrote: only a host
+	 * that is made to be tested knows anything, and any other writes nothing. The calling task may sleep.
+	 */
+	unsigned long (*page_said)(unsigned long space, unsigned long address, unsigned long at, char *text, unsigned long capacity);
 };
 
 #endif

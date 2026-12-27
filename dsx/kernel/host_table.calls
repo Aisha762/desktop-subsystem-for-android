@@ -1119,3 +1119,8 @@ value empties_for_all u64
 /// after that: a piece that did not come since the first time fails, and one that did not before is asked for anew.
 call file_comes(open: u64) -> i64
 call file_ready(open: u64, at: u64, length: u64, asked: words_out) -> i64
+/// Writes at `text` what is known of the page that the program of `space` has at `address` and the kernel at
+/// byte `at` of its memory: where the host has it, and what was done to it last, the newest at the end. How
+/// many bytes, `capacity` at most. For a test that finds a page without what a program wrote: only a host
+/// that is made to be tested knows anything, and any other writes nothing. The calling task may sleep.
+call page_said(space: u64, address: u64, at: u64, text: text_out, capacity: u64) -> u64

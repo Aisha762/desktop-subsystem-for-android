@@ -931,6 +931,17 @@ impl Calls for Looked {
         self.give_back()
     }
 
+    #[cfg(feature = "history")]
+    fn said_of(&self, at: u64) -> String {
+        self.inner.said_of(at)
+    }
+
+    #[cfg(feature = "history")]
+    fn done_to(&self, at: u64, len: u64) -> String {
+        let how = self.part(at, len, at).and_then(|(.., how)| how);
+        format!("looked after: {how:?}; {}", self.history.of(at, len))
+    }
+
     fn unlooked(&mut self, at: u64) -> Result<Option<(u64, u64)>> {
         let around = self.unlooked_place(at)?;
         Ok(around

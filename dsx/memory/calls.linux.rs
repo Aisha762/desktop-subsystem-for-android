@@ -126,6 +126,13 @@ pub trait Calls: Send {
         String::new()
     }
 
+    /// What was done lately to a page at the `len` bytes from `at`, in words, for a message about one that has
+    /// not what a program wrote.
+    #[cfg(feature = "history")]
+    fn done_to(&self, _at: u64, _len: u64) -> String {
+        String::new()
+    }
+
     /// Has every call asked for so far made, without waiting for them.
     fn leave(&mut self) -> Result<()> {
         self.finish()
