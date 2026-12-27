@@ -427,6 +427,15 @@ jobs:
             fr28_a_guest_program_on_linux_has_names_answered \
             fr28_a_guest_program_hears_at_once_that_who_answers_names_died
 
+      # A system whose files come to the host as they are read: who waits for a piece, and who does not.
+      - name: Wait for a piece of a file
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_pieces -- --ignored --nocapture --test-threads=1
+
       # What a guest process holds while its program waits, as the host's /proc shows it: no
       # descriptor of the kernel's memory, and nothing it can write that says where its memory is.
       - name: Look at what a guest process holds
@@ -1183,6 +1192,15 @@ jobs:
         working-directory: dsx
         run: bash ../.github/scripts/kernel/walks.sh "$DSX_KERNEL_OUT" "$RUNNER_TEMP/walks.txt" timeout 120 target/release/dsx-process-kernel
 
+      # A system whose files come to the host as they are read: who waits for a piece, and who does not.
+      - name: Wait for a piece of a file
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_pieces -- --ignored --nocapture --test-threads=1
+
       # What a guest process holds while its program waits, as the host's /proc shows it: no
       # descriptor of the kernel's memory, and nothing it can write that says where its memory is.
       - name: Look at what a guest process holds
@@ -1414,6 +1432,18 @@ jobs:
           cat "$RUNNER_TEMP/inside.txt"
           echo "the host process ended with $status (124: it was still running after two minutes)"
           bash ../.github/scripts/kernel/first-program.sh inside "$RUNNER_TEMP/inside.txt"
+
+      # As on Linux, and with the kernel's code in the compartments of the programs that wait.
+      - name: Wait for a piece of a file
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          if ! target/debug/examples/hypervisor.exe; then
+            echo "::notice::nothing waited: this runner's hypervisor makes no compartments"
+            exit 0
+          fi
+          DSX_TEST_KERNEL_IMAGE="$(cygpath -m "$PWD/../.scratch/kernel-core/out-arm64/vmlinux")" \
+            cargo test -q -p dsx-process --test guest_pieces -- --ignored --nocapture --test-threads=1
 
       # Last, as these are other builds of the kernel's program and its guest processes' than the ones
       # above. The kernel's code does not run in the compartments of an ARM64 processor yet.
@@ -1993,6 +2023,14 @@ jobs:
           $ended = $LASTEXITCODE
           foreach ($one in $old) { Set-NetFirewallProfile -Name $one.Name -Enabled $one.Enabled }
           exit $ended
+
+      # As on Linux, and with the kernel's code in the compartments of the programs that wait.
+      - name: Wait for a piece of a file
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$(cygpath -m "$PWD/../.scratch/kernel-core/out/vmlinux")" \
+            cargo test -q -p dsx-process --test guest_pieces -- --ignored --nocapture --test-threads=1
 
       # Its input is over as it starts, so the kernel is asked to power off before it looks for a
       # program, where it would panic. Nothing of the guest's shuts down for it.
