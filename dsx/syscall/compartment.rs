@@ -239,16 +239,7 @@ impl Compartment {
             // SAFETY: the compartment keeps the pages for longer than its host's part.
             unsafe { host.attach(inside::TOP, pages.start, pages.len(), true)? };
             let tables = &mut host.ways().tables;
-            let (at, code) = door::instructions();
-            let (segments_at, segments) = door::segments();
-            let (gate_at, gate) = door::gate();
-            let entry = inside::x86_64::slots_entry(bytes.len()).to_le_bytes();
-            for (to, what) in [
-                (x86_64::ENTRY_PAGE + at as u64, code),
-                (x86_64::ENTRY_PAGE + segments_at as u64, &segments),
-                (x86_64::ENTRY_PAGE + gate_at as u64, &gate),
-                (x86_64::RING0_TABLE + 8, &entry[..]),
-            ] {
+            for (to, what) in Self::way_in(inside) {
                 // SAFETY: both are within the fixed pages, which no thread uses yet.
                 unsafe { tables.fixed(to).copy_from(what.as_ptr(), what.len()) };
             }
@@ -266,6 +257,37 @@ impl Compartment {
             layout: Layout::of_this_processor(),
             blank: OnceLock::new(),
             kernel: inside.map(KernelMemory::new),
+        })
+    }
+
+    /// What [`Compartment::around`] wrote into the fixed pages for the way of a thread to the kernel's code and
+    /// back: where each part goes, and its bytes.
+    fn way_in(inside: &Inside) -> Vec<(u64, Vec<u8>)> {
+        let (at, code) = door::instructions();
+        let (segments_at, segments) = door::segments();
+        let (gate_at, gate) = door::gate();
+        let entry = inside::x86_64::slots_entry(inside.tables().len()).to_le_bytes();
+        vec![
+            (x86_64::ENTRY_PAGE + at as u64, code.to_vec()),
+            (x86_64::ENTRY_PAGE + segments_at as u64, segments),
+            (x86_64::ENTRY_PAGE + gate_at as u64, gate.to_vec()),
+            (x86_64::RING0_TABLE + 8, entry.to_vec()),
+        ]
+    }
+
+    /// Whether those bytes are there, and the entries that lead to them.
+    fn way_is_whole(&self) -> bool {
+        let Some(kernel) = &self.kernel else {
+            return true;
+        };
+        let made = x86_64::fixed_pages();
+        let entries = [x86_64::TOP_TABLE + 511 * 8, x86_64::RING0_TABLE]
+            .map(|at| (at, made[at as usize..][..8].to_vec()));
+        let tables = &mut self.host.ways().tables;
+        (Self::way_in(&kernel.inside).into_iter().chain(entries)).all(|(at, bytes)| {
+            let there = tables.fixed(at);
+            // SAFETY: they are within the fixed pages, which are there as long as the tables.
+            (0..bytes.len()).all(|byte| unsafe { there.add(byte).read_volatile() } == bytes[byte])
         })
     }
 
@@ -538,6 +560,7 @@ impl Compartment {
             stands: Default::default(),
             parked: Default::default(),
             taken_at: Default::default(),
+            failed_by: Default::default(),
             #[cfg(feature = "counts")]
             repeats: Default::default(),
         };
@@ -604,6 +627,8 @@ pub struct Thread<'a> {
     parked: std::cell::Cell<Option<Parked>>,
     // Where its own code was, and with which flags, as it was taken to the kernel's for an interrupt last.
     taken_at: std::cell::Cell<(u64, u64)>,
+    // The number of the last exception of the kernel's code.
+    failed_by: std::cell::Cell<u8>,
     // What the instruction of its last touch repeats: see [`Thread::left_to_repeat`].
     #[cfg(feature = "counts")]
     repeats: std::cell::Cell<Option<Repeats>>,
@@ -859,6 +884,31 @@ impl Thread<'_> {
         Ok(Some(words))
     }
 
+    /// What there is to say of a thread that cannot leave ([`Thread::left_words`]): the last exception of the
+    /// kernel's code, the processor's registers, what the thread's slot says, and whether the pages by which
+    /// it comes and goes are as they were made, as this process has them. An exception in code that is as
+    /// it was made says that the processor had something else there.
+    pub fn stuck(&self) -> String {
+        const WANTED: [Reg; 7] = [
+            Reg::Rip,
+            Reg::Rflags,
+            Reg::Rsp,
+            Reg::Cr3,
+            Reg::GsBase,
+            Reg::KernelGsBase,
+            Reg::Tr,
+        ];
+        let registers = self.host.get(&WANTED);
+        // SAFETY: the slot is there as long as the compartment, and the thread's code does not run.
+        let slot = self.slot.map(|slot| unsafe { slot.read_volatile() });
+        format!(
+            "exception {}; rip, flags, rsp, cr3, gs, the other gs and tr: {registers:x?}; {slot:x?}; the \
+             pages of the way in are as they were made: {}",
+            self.failed_by.get(),
+            self.compartment.way_is_whole()
+        )
+    }
+
     /// As [`Thread::run`], for a thread whose calls go to the kernel's code in the compartment.
     ///
     /// A stop on the way in or out is told where the thread's own code would go on, by its slot. One
@@ -963,11 +1013,12 @@ impl Thread<'_> {
                     address,
                     ..
                 } => {
+                    self.failed_by.set(vector);
                     return Ok(Exit::KernelFault {
                         vector,
                         code,
                         address,
-                    })
+                    });
                 }
                 Left::Memory { at, .. } if self.compartment.is_kernels(at) => {
                     let kernel = self.compartment.kernel.as_ref();

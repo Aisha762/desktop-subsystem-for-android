@@ -621,6 +621,11 @@ impl Thread<'_> {
     /// always says it: a thread's counter is the host's own.
     pub fn misses_clock(&self) {}
 
+    /// What there is to say of a thread that cannot leave, beside where it stands: nothing here yet.
+    pub fn stuck(&self) -> String {
+        String::new()
+    }
+
     /// Runs the thread until it leaves the compartment, and says why it left.
     ///
     /// After [`Exit::Syscall`] the thread stands just behind the call: running it again

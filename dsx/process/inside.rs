@@ -416,7 +416,8 @@ impl Inside {
             let at = registers::stands_at(thread)?;
             return Err(format!(
                 "a thread cannot leave on its way into the kernel's code or back: at {at:#x}, for \
-                 {why:?} at {address:#x}, error code {code:#x}"
+                 {why:?} at {address:#x}, error code {code:#x}; {}",
+                thread.stuck()
             )
             .into());
         };
