@@ -337,7 +337,7 @@ core::arch::global_asm!(
     // The host left the rest to the thread after all. The slot has everything that `iretq` takes.
     "swapgs",
     "dsx_door_parted:",
-    "jmp 14f",
+    "jmp 14b",
     ".balign 16",
     "dsx_door_out:",
     "mov [rdi], rax",
