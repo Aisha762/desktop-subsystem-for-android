@@ -363,6 +363,16 @@ impl Compartment {
         }
     }
 
+    /// Has the hypervisor take up the `len` bytes from byte `from` of the kernel's code and constants, which are
+    /// attached, as far as the host has them in memory: every process has the kernel's code use the same
+    /// few thousand pages, and each that is left to the first touch costs that touch about 20 us. They are pages of
+    /// the host's cache that all processes share, so no page comes to be by it.
+    pub fn take_up_constant(&self, from: u64, len: u64) {
+        if let Some(kernel) = &self.kernel {
+            kernel.take_up_constant(&self.host, from, len);
+        }
+    }
+
     /// Whether the compartment has a place for the kernel's memory
     /// ([`Compartment::resting_with`]).
     pub fn has_place_for_kernel(&self) -> bool {

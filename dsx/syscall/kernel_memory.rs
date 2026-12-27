@@ -145,6 +145,28 @@ impl KernelMemory {
         host.take_up_now(&ranges);
     }
 
+    /// Has the compartment take up what is in memory of the `len` bytes of code and constants from byte `from` on.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn take_up_constant<H: Hypervisor>(
+        &self,
+        host: &Compartment<H>,
+        from: u64,
+        len: u64,
+    ) {
+        let Some(at) = self.inside.place(from, len) else {
+            return;
+        };
+        if !self.inside.is_constant(from, len) {
+            return;
+        }
+        // Each piece by itself: a page that is on the disk alone ends the range that it is in.
+        let ranges: Vec<_> = (0..len)
+            .step_by(PIECE as usize)
+            .map(|done| (at + done, PIECE.min(len - done)))
+            .collect();
+        host.take_up_to_read(&ranges);
+    }
+
     /// Whether the piece of the kernel's memory from byte `from` on is attached, or its addresses are.
     pub(crate) fn has(&self, from: u64) -> bool {
         (self.pieces().range(..=from).next_back())
