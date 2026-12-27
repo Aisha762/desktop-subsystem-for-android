@@ -257,7 +257,7 @@ pub fn page_entry(page: u64, access: Access) -> u64 {
 
 /// The first of the bits that are left to whoever writes the tables. The kernel's code has it too
 /// (`mm/direct_x86_64.S`).
-const ROOM: u64 = 1 << 9;
+pub const ROOM: u64 = 1 << 9;
 
 /// The page or the table `entry` leads to.
 pub fn leads_to(entry: u64) -> u64 {

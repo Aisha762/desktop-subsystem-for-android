@@ -446,7 +446,7 @@ pub fn page_entry(page: u64, access: Access) -> u64 {
 }
 
 /// The first of the bits that are left to whoever writes the tables.
-const ROOM: u64 = 1 << 55;
+pub const ROOM: u64 = 1 << 55;
 
 /// The page or the table `entry` leads to.
 pub fn leads_to(entry: u64) -> u64 {
