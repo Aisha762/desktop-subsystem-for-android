@@ -2775,6 +2775,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # A walk of a path that meets a folder of /data's as it goes is done again.
+          if ! grep -a "hosted_gone: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "a walk of a path did not go on where a folder went meanwhile" >&2
+            grep -a "hosted_gone" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # A file that goes reads its entries as pages of a device only where they are.
           if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a file that went changed a page that it did not have" >&2
