@@ -568,7 +568,7 @@ fn fr7_the_pin_question_is_a_windows_11_dialog_with_add_as_its_accent_button() {
     let mut state = DialogState::new(false);
     assert_eq!(
         state.key(Key::Char('c'), &keys),
-        Outcome::Done(Answer::Cancelled)
+        Outcome::Done(Answer::Declined)
     );
     let mut state = DialogState::new(false);
     assert_eq!(
@@ -578,6 +578,7 @@ fn fr7_the_pin_question_is_a_windows_11_dialog_with_add_as_its_accent_button() {
 
     // Only Add is a yes.
     assert!(accepted(Answer::Confirmed { checked: false }));
+    assert!(!accepted(Answer::Declined));
     assert!(!accepted(Answer::Cancelled));
 }
 
