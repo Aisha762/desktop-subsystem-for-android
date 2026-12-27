@@ -6345,6 +6345,11 @@ impl<H: Host> Spaces for Guests<H> {
 
     fn end_silent(&self, process: u32) -> bool {
         let found = self.process(process);
+        // What its threads are at is all that says why, and it is gone with them.
+        #[cfg(all(windows, feature = "settle-dump"))]
+        if found.is_some() && crate::crash::fell_silent(process) {
+            return true;
+        }
         if let Some(guest) = &found {
             guest.end("a processor of the kernel waited for it too long");
         }
