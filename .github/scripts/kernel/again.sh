@@ -5,7 +5,8 @@
 #
 #   again.sh whole|many <kernel out> <folder to work in> <how many runs> <the folder of the built programs>
 #
-# `whole` is its whole run. `many` goes no further than where it has a program run in new processes, of which
+# `whole` is its whole run, whose checks of how long things take are for a kernel without the checks of
+# dsx/kernel/linux/tests/checks.config. `many` goes no further than where it has a program run in new processes, of which
 # there are 4000 then. With programs built with the feature settle-dump, what a thread did last is said
 # where it could not go on, and where a page fault of a program came late and was dropped.
 #
