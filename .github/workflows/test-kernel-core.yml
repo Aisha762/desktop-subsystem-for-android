@@ -161,10 +161,19 @@ jobs:
       - name: Fetch the source if it is not there, and put the compiler cache to use
         run: bash .github/scripts/kernel/core-build.sh setup
 
+      # With the checks of a kernel made to be tested, but where it is timed against another commit's.
       - name: Configure the kernel
+        env:
+          AGAINST: ${{ inputs.against }}
         run: |
           cp dsx/kernel/linux/tests/init.config "$DSX_KERNEL_CONFIG"
+          if [ -z "$AGAINST" ]; then cat dsx/kernel/linux/tests/checks.config >> "$DSX_KERNEL_CONFIG"; fi
           dsx/kernel/linux/build.sh config
+          if [ -z "$AGAINST" ]; then
+            while read -r option; do
+              grep -qx "$option" "$DSX_KERNEL_OUT/.config" || { echo "the kernel has no $option"; exit 1; }
+            done < <(grep '^CONFIG_' dsx/kernel/linux/tests/checks.config)
+          fi
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
       # When this fails, it ends at the first error, with the end of the compiler's output
