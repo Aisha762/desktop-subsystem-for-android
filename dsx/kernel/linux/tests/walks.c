@@ -19,6 +19,7 @@ typedef unsigned long word;
 #define MIB (256 * PAGE)
 #define READ_ONLY 1
 #define READ_WRITE 3
+#define MAP_ALL 1		/* MAP_SHARED */
 #define MAP_OWN 0x22		/* MAP_PRIVATE | MAP_ANONYMOUS */
 #define MAP_THERE 0x32		/* the same and MAP_FIXED */
 #define NOT_NEEDED 4		/* MADV_DONTNEED */
@@ -535,6 +536,48 @@ static void reads_a_file(void)
 	unmap(to, all);
 }
 
+/*
+ * A program that reads a mapped file from one end to the other has more of it mapped with each touch that
+ * finds a page missing, and one that touches here and there only the 64 KiB around.
+ */
+static void maps_a_file(void)
+{
+	/* Each table of 2 MiB begins anew: 1, 1, 2, 4 and then 8 times 64 KiB, in three of them at the most. */
+	enum { AROUND = 16, MOST_TOUCHES = 24 };
+	word all = 4 * MIB / PAGE, at, touches, turn;
+	long file = must(call(MEMFD, (long)"mapped", 0, 0, 0, 0, 0), "memfd_create");
+	char *from = map(all);
+
+	writes(from, 0, all);
+	for (at = 0; at < all * PAGE;)
+		at += (word)must(call(PWRITE, file, (long)(from + at), (long)(all * PAGE - at), (long)at, 0, 0),
+				 "pwrite");
+	unmap(from, all);
+	/* From the first page on, and then from the last one back. */
+	for (turn = 0; turn < 2; turn++) {
+		char *pages = (char *)must(call(MMAP, 0, (long)(all * PAGE), READ_ONLY, MAP_ALL, file, 0), "mmap");
+
+		for (at = touches = 0; at < all; at++) {
+			word page = turn ? all - 1 - at : at;
+
+			touches += !there(pages + page * PAGE, 1);
+			has(pages, page, page + 1, 1, "a file that is mapped");
+		}
+		if (touches > MOST_TOUCHES) {
+			say_number(touches);
+			say(" touches found a page of a file missing\n");
+			fail("a file is mapped in small parts to a program that reads all of it");
+		}
+		unmap(pages, all);
+	}
+	from = (char *)must(call(MMAP, 0, (long)(all * PAGE), READ_ONLY, MAP_ALL, file, 0), "mmap");
+	for (at = touches = 0; at < all; at += 3 * AROUND, touches++)
+		has(from, at, at + 1, 1, "a page here and there of a file");
+	if (there(from, all) > touches * AROUND)
+		fail("a program that touches a file here and there has more of it than what is around");
+	unmap(from, all);
+}
+
 /* A process that is not in front any more has only what it used, and what it used stays. */
 static void rests(void)
 {
@@ -583,6 +626,7 @@ void begin(void)
 	forks();
 	parts();
 	reads_a_file();
+	maps_a_file();
 	rests();
 	say("walks: memory that came in runs is as any other, after ");
 	say_number((now() - since) / 1000000);

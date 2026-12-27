@@ -179,6 +179,8 @@ void hosted_spent_told(enum hosted_spent_why why, unsigned long runs, unsigned l
  * kernel said to it, with VM_FAULT_MAJOR also when that was before it was asked once more.
  */
 void hosted_spent_touched(pte_t before, pte_t after, bool anonymous, bool write, vm_fault_t fault);
+/* With a touch of a file's page, `bytes` further on were mapped too, or none (mm/space.c). */
+void hosted_spent_further(unsigned long bytes);
 /* What the tables hold for the page at `address`, with the lock of the address space (mm/space.c). */
 pte_t hosted_page_entry(struct mm_struct *mm, unsigned long address);
 /* How many pages the host was told of for `why` since the start, and how many it was known to know. */
@@ -252,6 +254,10 @@ static inline void hosted_spent_reached(unsigned long count, bool write, u64 sin
 
 static inline void hosted_spent_told(enum hosted_spent_why why, unsigned long runs,
 				     unsigned long pages, unsigned long known)
+{
+}
+
+static inline void hosted_spent_further(unsigned long bytes)
 {
 }
 
