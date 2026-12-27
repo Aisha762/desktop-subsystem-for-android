@@ -61,12 +61,19 @@
  *
  * A host that has all of it there from the start (memory_ready is NULL) is only told what goes back.
  *
- * A record page that is new, or whose memory the host took, holds either what it held or zeros. A
- * zero record is a free page's record in every field but one: its map count reads 0 where a free
- * page's reads -1. It is on no list, is not the first of a free block, is not reserved and has no
- * user, so a walk passes over it as over any page inside a free block. Nothing reads the map count
- * before the page is allocated, so the allocation sets it. The checks that do read it on the way
- * (debugging, poisoning, clearing at alloc or free) keep the records instead.
+ * What is in a record page whose memory the host took is not known: zeros, what it held, or what it
+ * held some time before that. Windows says that it is undefined, and it may have an older copy in its
+ * swap file. A record of then can say that its page is the first of a free block, with neighbours on a
+ * list that are somebody else's by now. So nobody goes by a record inside a free block, and each is
+ * made anew (made_anew()) as its page gets to be more than that:
+ *
+ * - the first of a smaller free block, as the allocator splits the one around it
+ *   (__wrap___set_page_guard()), and as page blocks are isolated (commit_around());
+ * - one of the pages of an allocation (hosted_records_ready()).
+ *
+ * Both write next to what the allocator writes at that moment, so it costs no memory and next to no
+ * time. The checks that read the records of free pages (debugging, poisoning, clearing at alloc or
+ * free) keep them instead.
  */
 
 #include <linux/atomic.h>
@@ -102,6 +109,9 @@ static unsigned long *walked __ro_after_init;
 #error "Without CONFIG_SMP nothing says that a block left the allocator's lists."
 #endif
 
+/* How many take memory away now. */
+static atomic_t taking_away = ATOMIC_INIT(0);
+
 #define NO_BLOCK	ULONG_MAX
 
 /* A bit for each free block that nobody used and whose records are not there. */
@@ -122,6 +132,16 @@ static bool records_are_read(void)
 {
 	return IS_ENABLED(CONFIG_DEBUG_VM) || want_init_on_free() || want_init_on_alloc(0) ||
 	       page_poisoning_enabled_static() || debug_pagealloc_enabled_static();
+}
+
+/*
+ * Has the record of `page` say what a page's does that nobody uses: it is on no list, is not the first of a
+ * free block and has no user. The zone and the node of all memory are 0. Nothing of it was known before.
+ */
+static __always_inline void made_anew(struct page *page)
+{
+	memset(page, 0, sizeof(*page));
+	atomic_set(&page->_mapcount, -1);
 }
 
 /* The page of records, counted from the first, that the record of page `pfn` begins in. */
@@ -282,7 +302,7 @@ static bool inside(struct page *page, unsigned int order, unsigned long *from, u
 
 /*
  * Gives back the memory of the pages of the records of the free block of 2^`order` pages at `page`,
- * all but the one its first record is in, and says of how many it went. They can be read as before.
+ * all but the one its first record is in, and says of how many it went. They can be read, and say nothing.
  * Whoever calls this has the block to itself: it is off the allocator's lists, and nothing writes
  * its records meanwhile.
  */
@@ -291,7 +311,8 @@ long hosted_records_give_back(struct page *page, unsigned int order)
 	unsigned long from, end, at, stop, first;
 	long given = 0;
 
-	if (!inside(page, order, &from, &end))
+	/* Who isolates page blocks just had their records made. */
+	if (atomic_read(&taking_away) || !inside(page, order, &from, &end))
 		return 0;
 	/* Nobody walks them again, so that they take no memory while the block is free. */
 	first = page_to_pfn(page);
@@ -317,9 +338,8 @@ long hosted_records_give_back(struct page *page, unsigned int order)
 /*
  * Every walk of memory asks for the first page of a block this way before it looks at the rest
  * of it. A page block whose records are not in use is inside a free block. Taking memory away
- * isolates that as well, and looks for where the rest of it ends, so it counts there.
+ * isolates that as well, and looks for where the rest of it ends, so it counts there (taking_away).
  */
-static atomic_t taking_away = ATOMIC_INIT(0);
 
 struct page *__real_pfn_to_online_page(unsigned long pfn);
 struct page *__wrap_pfn_to_online_page(unsigned long pfn);
@@ -479,7 +499,21 @@ static bool commit_around(unsigned long start, unsigned long end)
 		fill_ahead();
 		spin_unlock_irqrestore(&unused_in->lock, flags);
 	}
-	return all && hosted_records_commit(start, end - start);
+	all = all && hosted_records_commit(start, end - start);
+	/* A block is split where a page block in it begins, whose record is asked for first. */
+	for (pfn = start; all && pfn < min(end, covered); pfn += pageblock_nr_pages) {
+		struct page *block = pfn_to_page(ALIGN_DOWN(pfn, MAX_ORDER_NR_PAGES));
+		struct page *page = pfn_to_page(pfn);
+		struct zone *zone = page_zone(block);
+
+		if (page == block)
+			continue;
+		spin_lock_irqsave(&zone->lock, flags);
+		if (PageBuddy(block) && buddy_order(block) == MAX_PAGE_ORDER)
+			made_anew(page);
+		spin_unlock_irqrestore(&zone->lock, flags);
+	}
+	return all;
 }
 #endif
 
@@ -537,6 +571,8 @@ static void no_records(unsigned long pfn)
  *
  * A page block comes past its half before a smaller part of it is used, and can be walked from
  * there on.
+ *
+ * The half was inside the block until now, so its first record says nothing.
  */
 bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int order);
 bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int order)
@@ -549,6 +585,7 @@ bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int 
 	}
 	if (order == pageblock_order - 1)
 		commit_block(page_to_pfn(page));
+	made_anew(page);
 	return false;
 }
 
@@ -633,6 +670,18 @@ void __init __wrap_memblock_free_pages(struct page *page, unsigned long pfn, uns
 	spin_unlock_irqrestore(&zone->lock, flags);
 }
 
+#ifdef CONFIG_DEBUG_VM
+/*
+ * Linux writes to memory it set aside for records as it starts, to find who reads one that nobody made. The
+ * records here are elsewhere, and are zeros from the start: the host would only have to find memory for what
+ * nobody uses.
+ */
+void __wrap_page_init_poison(struct page *page, size_t size);
+void __wrap_page_init_poison(struct page *page, size_t size)
+{
+}
+#endif
+
 void __real_memblock_free_all(void);
 void __wrap_memblock_free_all(void);
 void __init __wrap_memblock_free_all(void)
@@ -705,9 +754,11 @@ void hosted_records_ready(struct page *page, unsigned int order)
 	/* Those of a smaller block are there, and its page block can be walked, since the split. */
 	if (order >= pageblock_order && !hosted_records_commit(page_to_pfn(page), count))
 		no_records(page_to_pfn(page));
-	for (i = 0; i < count; i++)
-		if (!data_race(page[i].page_type))
-			atomic_set(&page[i]._mapcount, -1);
+	/* The first one was the allocator's: it is a free block's no more, and says so. */
+	if (!data_race(page->page_type))
+		atomic_set(&page->_mapcount, -1);
+	for (i = 1; i < count; i++)
+		made_anew(page + i);
 }
 
 #ifdef CONFIG_HOSTED_TEST_MEMORY

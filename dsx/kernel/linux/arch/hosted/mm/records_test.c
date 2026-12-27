@@ -10,6 +10,9 @@
  * While every processor takes and frees blocks of every size and type, the records of each block
  * of the largest size are all there, unless it is one free block, and a free block can be taken off
  * the allocator's lists and put back, which looks at every record of it.
+ *
+ * What an earlier use of a page left in its record is gone as the page is allocated again, also inside a
+ * larger block: the host may leave any contents there that the record ever had.
  */
 
 #include <linux/completion.h>
@@ -33,6 +36,9 @@
 #include <asm/records.h>
 
 #include "../../../mm/internal.h"
+
+/* What the allocator asks of each half as it splits a block (records.c). */
+bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int order);
 
 /*
  * Looks at every record of every page block that a walk of memory is let into, as the kernel's own
@@ -114,6 +120,30 @@ static void __init isolate_some(unsigned int largest)
 			}
 		}
 	}
+}
+
+/*
+ * Has the records inside the block of `count` pages at `page` say what they may once have said: that their pages
+ * are the first of small free blocks, or are used. The lists are of themselves alone.
+ */
+static void __init older(struct page *page, unsigned long count)
+{
+	unsigned long i;
+
+	for (i = 1; i < count; i++) {
+		page[i].flags.f = BIT(PG_locked) | BIT(PG_lru);
+		INIT_LIST_HEAD(&page[i].buddy_list);
+		set_page_private(page + i, 3);
+		page[i].page_type = PGTY_buddy << 24;
+		atomic_set(&page[i]._refcount, 1);
+	}
+}
+
+/* Whether the record of `page` says that nobody uses it. */
+static bool __init new_record(const struct page *page)
+{
+	return atomic_read(&page->_mapcount) == -1 && !page_ref_count(page) && !page->flags.f &&
+	       !page->mapping && !page_private(page);
 }
 
 static atomic_t at_work = ATOMIC_INIT(0);
@@ -276,15 +306,25 @@ static int __init records_test(void)
 		if (PageBuddy(page + i) || PageLRU(page + i) || PageReserved(page + i) ||
 		    PageCompound(page + i) || page_ref_count(page + i))
 			wrong++;
-	/* What the host may have left in them: zeros. */
+	/* What the host may have left in them: zeros, */
 	memset(page + 1, 0, (count - 1) * sizeof(struct page));
 	hosted_records_ready(page, order);
 	if (open_blocks(page, order) != count / pageblock_nr_pages)
 		failed = true;
 	for (i = 1; i < count; i++)
-		if (atomic_read(&page[i]._mapcount) != -1 || page_ref_count(page + i) ||
-		    page[i].flags.f || page[i].mapping)
+		if (!new_record(page + i))
 			wrong++;
+	/* or what they said long before. They are made anew as its pages are used, and as it is split. */
+	older(page, count);
+	hosted_records_ready(page, order);
+	for (i = 1; i < count; i++)
+		if (!new_record(page + i))
+			wrong++;
+	older(page, count);
+	__wrap___set_page_guard(page_zone(page), page + count / 2, order - 1);
+	if (!new_record(page + count / 2))
+		wrong++;
+	hosted_records_ready(page, order);
 	if (wrong)
 		failed = true;
 	if (!owners_come_and_go(page, order))
