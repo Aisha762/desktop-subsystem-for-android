@@ -279,6 +279,15 @@ pub fn ran(_channel: &Channel, _thread: &Thread<'_>, _from: Option<Instant>) {
         _channel.did(Work::ClockAsked, asked);
         _channel.did(Work::ClockTold, told);
         _channel.did(Work::ClockUnsure, unsure);
+        let [ran, hypervisor, missed, missing] = _thread.hypervisor_counted();
+        for (work, more) in [
+            (Work::ProcessorsRan, ran),
+            (Work::HypervisorRan, hypervisor),
+            (Work::PagesMissed, missed),
+            (Work::PagesMissing, missing),
+        ] {
+            _channel.did(work, more);
+        }
     }
 }
 

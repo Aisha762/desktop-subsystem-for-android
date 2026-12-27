@@ -510,6 +510,14 @@ impl Thread<'_> {
         self.host.clock_asked()
     }
 
+    /// What the hypervisor counted for the processors that the thread ran on since this was asked before, in
+    /// nanoseconds: how long they ran, how much of that was the hypervisor's own code, how often code touched a
+    /// page that the hypervisor had yet to take up, and how long that took. All 0 where it counts nothing.
+    #[cfg(feature = "counts")]
+    pub fn hypervisor_counted(&self) -> [u64; 4] {
+        self.host.hypervisor_counted()
+    }
+
     /// The host's part of the thread, for this package's own tests of a hypervisor.
     #[cfg(test)]
     pub(crate) fn host(&self) -> &HostThread<'_> {
