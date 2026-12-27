@@ -46,6 +46,15 @@ static __always_inline void hosted_test_one(const unsigned int *word)
 }
 #endif
 
+#ifdef CONFIG_HOSTED_TEST_PAGES_USED
+/* Ends the kernel where what was written to the lists of free pages under this lock is not there (mm/used.c). */
+void hosted_test_lists(const u32 *word);
+#else
+static __always_inline void hosted_test_lists(const u32 *word)
+{
+}
+#endif
+
 static __always_inline int arch_spin_trylock(arch_spinlock_t *lock)
 {
 	hosted_test_one(NULL);
@@ -61,6 +70,7 @@ static __always_inline void arch_spin_lock(arch_spinlock_t *lock)
 static __always_inline void arch_spin_unlock(arch_spinlock_t *lock)
 {
 	hosted_test_one(hosted_lock_word(lock));
+	hosted_test_lists(hosted_lock_word(lock));
 	hosted_lock_let_go(hosted_lock_word(lock), hosted_lock_me);
 }
 

@@ -65,16 +65,24 @@
  * held some time before that. Windows says that it is undefined, and it may have an older copy in its
  * swap file. A record of then can say that its page is the first of a free block, with neighbours on a
  * list that are somebody else's by now. So nobody goes by a record inside a free block, and each is
- * made anew (made_anew()) as its page gets to be more than that:
+ * made anew (made_anew()) before that.
  *
- * - the first of a smaller free block, as the allocator splits the one around it
- *   (__wrap___set_page_guard()), and as page blocks are isolated (commit_around());
- * - one of the pages of an allocation (hosted_records_ready()).
+ * Who walks records steps over a free block from its first one, and has the lock of the zone where it matters. So a
+ * record inside may say anything for as long as the block is on the allocator's lists, and not a moment longer:
+ *
+ * - The page of records that the first one is in is right all the time. It never goes back, and it is made anew as a
+ *   block becomes the first of its own: as the allocator splits the one around it (__wrap___set_page_guard()), and as
+ *   page blocks are isolated (commit_around()). A block of 64 pages or less has all of its records there.
+ * - The others of a larger block are made anew as it leaves the lists, before the lock is let go of
+ *   (hosted_records_taken()).
+ * - They go back while the block is on the lists again, under the lock (hosted_records_put_back()). Only those of
+ *   whole page blocks go before, as nobody walks these then. The processes that have them too let go of them first,
+ *   with what is in them still there, as that takes longer.
  *
  * Who comes to a page by its place, and not from the allocator's lists, asks whether it is inside a larger free
  * block before it takes it for the first of one (hosted_records_inside()).
  *
- * The two write next to what the allocator writes at that moment, so it costs no memory and next to no
+ * All of this writes next to what the allocator writes at that moment, so it costs no memory and next to no
  * time. The checks that read the records of free pages (debugging, poisoning, clearing at alloc or
  * free) keep them instead.
  */
@@ -90,8 +98,10 @@
 #include <linux/page-isolation.h>
 #include <linux/pageblock-flags.h>
 #include <linux/printk.h>
+#include <linux/sched/clock.h>
 #include <linux/spinlock.h>
 #include <linux/vmstat.h>
+#include <trace/events/kmem.h>
 
 #include <asm/host.h>
 #include <asm/records.h>
@@ -112,6 +122,10 @@ static unsigned long *walked __ro_after_init;
 #ifndef CONFIG_SMP
 #error "Without CONFIG_SMP nothing says that a block left the allocator's lists."
 #endif
+
+/* What a page of records has the records of: a block of so many pages at a multiple of that. */
+#define TOGETHER_ORDER	(PAGE_SHIFT - ilog2(sizeof(struct page)))
+static_assert(1UL << ilog2(sizeof(struct page)) == sizeof(struct page));
 
 /* How many take memory away now. */
 static atomic_t taking_away = ATOMIC_INIT(0);
@@ -169,6 +183,15 @@ static __always_inline void made_anew(struct page *page)
 	atomic_set(&page->_mapcount, -1);
 }
 
+/* As the block of 2^`order` pages at `page` gets to be one of its own: all in the page of its first record. */
+static void made_first(struct page *page, unsigned int order)
+{
+	unsigned int i;
+
+	for (i = 0; i < 1U << min_t(unsigned int, order, TOGETHER_ORDER); i++)
+		made_anew(page + i);
+}
+
 /* The page of records, counted from the first, that the record of page `pfn` begins in. */
 static unsigned long page_of(unsigned long pfn)
 {
@@ -216,6 +239,8 @@ static bool bring(unsigned long pfn, unsigned long count)
 	return bring_pages(page_of(start), page_of(end - 1) + 1);
 }
 
+static void no_records(unsigned long pfn);
+
 /* Whether all records of the page block that page `pfn` is in are there. */
 static bool block_there(unsigned long pfn)
 {
@@ -239,6 +264,9 @@ bool hosted_records_inside(struct page *page, unsigned int order)
 	unsigned long pfn = page_to_pfn(page), first;
 	struct page *block;
 
+	/* Nobody walks the page block: it is free, or on its way to be or from it. */
+	if (pfn < covered && !atomic_read(&taking_away) && !test_bit(pfn >> pageblock_order, walked))
+		return true;
 	while (++order < NR_PAGE_ORDERS) {
 		first = ALIGN_DOWN(pfn, 1UL << order);
 		/* The first record of a free block is always there. */
@@ -348,10 +376,19 @@ static bool inside(struct page *page, unsigned int order, unsigned long *from, u
 }
 
 /*
+ * Whether the records of a block of 2^`order` pages go back only as it is on the allocator's lists again: its page
+ * block is walked meanwhile, and the host may leave anything in what went.
+ */
+static bool goes_later(unsigned int order)
+{
+	return there && order < pageblock_order && hosted_host->kernel_undefined;
+}
+
+/*
  * Gives back the memory of the pages of the records of the free block of 2^`order` pages at `page`,
  * all but the one its first record is in, and says of how many it went. They can be read, and say nothing.
  * Whoever calls this has the block to itself: it is off the allocator's lists, and nothing writes
- * its records meanwhile.
+ * its records meanwhile. Those that go later (goes_later()) go with hosted_records_put_back(), and are counted here.
  */
 long hosted_records_give_back(struct page *page, unsigned int order)
 {
@@ -374,6 +411,12 @@ long hosted_records_give_back(struct page *page, unsigned int order)
 	}
 	at = (from - (unsigned long)vmemmap) >> PAGE_SHIFT;
 	end = (end - (unsigned long)vmemmap) >> PAGE_SHIFT;
+	if (goes_later(order)) {
+		/* All of them are there, since the page block they are in was split. */
+		if (!hosted_host->kernel_apart(address_of(at), (end - at) << PAGE_SHIFT))
+			return 0;
+		return end - at;
+	}
 	for (at = find_next_bit(there, end, at); at < end; at = find_next_bit(there, end, stop)) {
 		stop = find_next_zero_bit(there, end, at);
 		if (hosted_host->kernel_free(address_of(at), (stop - at) << PAGE_SHIFT))
@@ -482,8 +525,29 @@ static void fill_ahead(void)
  * left and with the zone's lock, whether it is split, allocated as a whole or taken off for another
  * reason (__del_page_from_free_list()). Nobody can look for a block before another one is there.
  */
+#ifdef CONFIG_COMPACTION
+/*
+ * Who compacts memory for a block of its own takes one as it comes free, which may have joined others whose records
+ * went back. It is off the lists as fewer free pages are counted, still under the lock.
+ */
+static void captured(long delta)
+{
+	const struct capture_control *mine = current->capture_control;
+	struct page *page = mine ? READ_ONCE(mine->page) : NULL;
+
+	if (page && delta == -(1L << mine->cc->order))
+		hosted_records_taken(page, mine->cc->order);
+}
+#else
+static inline void captured(long delta)
+{
+}
+#endif
+
 void __wrap___mod_zone_page_state(struct zone *zone, enum zone_stat_item item, long delta)
 {
+	if (item == NR_FREE_PAGES && delta < 0)
+		captured(delta);
 	/* Every other count, and nearly all are. */
 	if (likely(item != NR_FREE_PAGES_BLOCKS)) {
 		__real___mod_zone_page_state(zone, item, delta);
@@ -557,7 +621,7 @@ static bool commit_around(unsigned long start, unsigned long end)
 			continue;
 		spin_lock_irqsave(&zone->lock, flags);
 		if (PageBuddy(block) && buddy_order(block) == MAX_PAGE_ORDER)
-			made_anew(page);
+			made_first(page, pageblock_order);
 		spin_unlock_irqrestore(&zone->lock, flags);
 	}
 	return all;
@@ -632,9 +696,44 @@ bool __wrap___set_page_guard(struct zone *zone, struct page *page, unsigned int 
 	}
 	if (order == pageblock_order - 1)
 		commit_block(page_to_pfn(page));
-	made_anew(page);
+	made_first(page, order);
 	return false;
 }
+
+/* As the block leaves the allocator's lists, with the zone's lock held: all but the first of its pages of records. */
+void hosted_records_taken(struct page *page, unsigned int order)
+{
+	unsigned long count = 1UL << order, i;
+
+	if (order <= TOGETHER_ORDER || records_are_read())
+		return;
+	/* Those of whole page blocks may not be there. Nobody walks them before hosted_records_ready(). */
+	if (order >= pageblock_order && !bring(page_to_pfn(page), count))
+		no_records(page_to_pfn(page));
+	for (i = 1UL << TOGETHER_ORDER; i < count; i++)
+		made_anew(page + i);
+}
+
+/* The allocator says of each block that it takes for somebody, still with the lock, that it does (kmem.h). */
+static void taken_here(void *unused, struct page *page, unsigned int order, int type, int refill)
+{
+	hosted_records_taken(page, order);
+}
+
+static void taken_of_another_type(void *unused, struct page *page, int order, int had, int type, int its)
+{
+	hosted_records_taken(page, order);
+}
+
+static int __init taken_start(void)
+{
+	/* Nothing went back to the host before this. Without it anything could be in what did. */
+	if (register_trace_mm_page_alloc_zone_locked(taken_here, NULL) ||
+	    register_trace_mm_page_alloc_extfrag(taken_of_another_type, NULL))
+		panic("hosted: the kernel cannot hear which pages are allocated\n");
+	return 0;
+}
+early_initcall(taken_start);
 
 /* The records of memory that is in use as the kernel starts are written now. */
 void __real_reserve_bootmem_region(phys_addr_t start, phys_addr_t end, int nid);
@@ -771,18 +870,54 @@ void hosted_records_unused_told(void)
 	spin_unlock_irqrestore(&unused_in->lock, flags);
 }
 
+/* How often records went back under the lock, how long that took, and the longest, in ns. All under the lock. */
+static struct { unsigned long calls, ns, longest; } emptied;
+
+void hosted_records_emptied(unsigned long *calls, unsigned long *ns, unsigned long *longest)
+{
+	*calls = READ_ONCE(emptied.calls);
+	*ns = READ_ONCE(emptied.ns);
+	*longest = READ_ONCE(emptied.longest);
+}
+
+/*
+ * The block of 2^`order` pages at `page` is on the allocator's lists, by itself or as a part of a larger one, and the
+ * zone's lock is held. The host has the memory of its records now, but for that of the page of the first.
+ */
+static void empty_inside(struct page *page, unsigned int order)
+{
+	unsigned long from, end, took;
+	u64 start;
+
+	if (atomic_read(&taking_away) || !inside(page, order, &from, &end))
+		return;
+	start = local_clock();
+	/* What the host keeps stays as it is. */
+	hosted_host->kernel_empty(from, end - from);
+	took = local_clock() - start;
+	WRITE_ONCE(emptied.calls, emptied.calls + 1);
+	WRITE_ONCE(emptied.ns, emptied.ns + took);
+	if (took > emptied.longest)
+		WRITE_ONCE(emptied.longest, took);
+	if (IS_ENABLED(CONFIG_HOSTED_TEST_PAGES_USED) && is_power_of_2(emptied.calls))
+		printk_deferred(KERN_INFO "hosted_records: went back %lu times under the zone's lock, in %lu us, the longest %lu ns\n",
+				emptied.calls, emptied.ns / NSEC_PER_USEC, emptied.longest);
+}
+
 /*
  * The free block at `page` went back on the allocator's lists after the host was told of it, last on
  * its list. If it is of the largest size it goes before those that nobody used: memory that was
  * used is used again first, so there are records for as much memory as was in use at once, and not
  * in the end for all of it. The caller has the zone's lock.
  */
-void hosted_records_put_back(struct page *page)
+void hosted_records_put_back(struct page *page, unsigned int order)
 {
 	unsigned long pfn = ALIGN_DOWN(page_to_pfn(page), MAX_ORDER_NR_PAGES);
 	struct page *block = pfn_to_page(pfn);
 	struct page *first;
 
+	if (goes_later(order))
+		empty_inside(page, order);
 	if (ahead[0] == NO_BLOCK || pfn >= covered || pfn == ahead[0] || pfn == ahead[1] ||
 	    page_zone(block) != unused_in || !block_there(pfn) || !PageBuddy(block) ||
 	    buddy_order(block) != MAX_PAGE_ORDER)

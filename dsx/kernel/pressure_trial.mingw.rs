@@ -12,6 +12,10 @@
 //! zeros or as it was last, but as it was at some shortage before. Windows says that what is in discarded memory
 //! is undefined. A page that it wrote to its paging file earlier and that changed since may read as that then.
 //! Free pages of less than 64 KiB together that were given back have a pattern in every word.
+//!
+//! With `told` in its place a program's process lets go of the kernel's pieces that went by itself, and the kernel's
+//! process waits for that. It takes them out of the other process from outside otherwise, whatever the kernel's code
+//! does there meanwhile. A fault that is there one way and not the other is of that.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,6 +37,7 @@ struct Trial {
     short: Duration,
     plentiful: Duration,
     older: bool,
+    told: bool,
 }
 
 impl Trial {
@@ -43,9 +48,10 @@ impl Trial {
             (!time.is_zero()).then_some(time)
         };
         let (short, plentiful) = (time()?, time()?);
-        let older = match words.next() {
-            None => false,
-            Some("older") => true,
+        let (older, told) = match words.next() {
+            None => (false, false),
+            Some("older") => (true, false),
+            Some("told") => (false, true),
             Some(_) => return None,
         };
         let more = words.next().is_some();
@@ -53,6 +59,7 @@ impl Trial {
             short,
             plentiful,
             older,
+            told,
         })
     }
 
@@ -80,6 +87,9 @@ impl Shortages {
         eprintln!("pressure: told that memory is short as {trial:?} has it");
         if trial.older {
             OLDER.store(true, Ordering::Release);
+        }
+        if trial.told {
+            TOLD.store(true, Ordering::Release);
         }
         let over = Arc::new((Mutex::new(false), Condvar::new()));
         let ends = over.clone();
@@ -139,6 +149,14 @@ fn tell(trial: Trial, over: &(Mutex<bool>, Condvar), began: impl Fn()) {
             return;
         }
     }
+}
+
+/// Whether a program's process is to let go of the kernel's pieces by itself.
+static TOLD: AtomicBool = AtomicBool::new(false);
+
+/// What [`TOLD`] says.
+pub fn pieces_are_told() -> bool {
+    TOLD.load(Ordering::Acquire)
 }
 
 /// Whether pages of records are to read as they were earlier.
@@ -244,15 +262,17 @@ mod tests {
 
     #[test]
     fn nfr2_what_the_file_says_is_how_often_memory_is_short() {
-        let of = |short, plentiful, older| {
+        let of = |short, plentiful, older, told| {
             Some(Trial {
                 short: Duration::from_millis(short),
                 plentiful: Duration::from_millis(plentiful),
                 older,
+                told,
             })
         };
-        assert_eq!(Trial::of("50 150\r\n"), of(50, 150, false));
-        assert_eq!(Trial::of("5 20 older"), of(5, 20, true));
+        assert_eq!(Trial::of("50 150\r\n"), of(50, 150, false, false));
+        assert_eq!(Trial::of("5 20 older"), of(5, 20, true, false));
+        assert_eq!(Trial::of("20 30 told"), of(20, 30, false, true));
         for wrong in ["", "50", "0 50", "50 0", "50 x", "50 50 new", "5 5 older 5"] {
             assert_eq!(Trial::of(wrong), None, "{wrong:?}");
         }

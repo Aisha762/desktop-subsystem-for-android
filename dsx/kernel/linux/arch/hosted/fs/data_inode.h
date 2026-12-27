@@ -52,6 +52,8 @@ struct data_fs {
 	struct list_head held;
 	/* The file system is being taken away: they wait no longer, and the host's files stay. */
 	bool closing;
+	/* The kernel ends, and the ext4 may not be written any more: what waits stays as it is. */
+	bool ended;
 	/* What the host's files were as a checkpoint of the ext4 began: NULL when it has none. */
 	struct checkpoint *checkpoint;
 	/* A remount says that the checkpoint is committed. */

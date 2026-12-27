@@ -3176,6 +3176,46 @@ fn kernel_free(address: u64, length: u64) -> u64 {
 }
 
 kernel_abi! {
+fn kernel_apart(address: u64, length: u64) -> u64 {
+    #[cfg(windows)]
+    return own_memory(address, length, |window, at, len| {
+        let (Some(mapped), Some(spaces)) = (mapped(), spaces()) else {
+            return Ok(());
+        };
+        // As in `kernel_free`, with what is in them still there.
+        let gone = window.apart(&mapped.memory, at, len)?;
+        if !gone.is_empty() {
+            spaces.pieces_gone(&gone);
+        }
+        Ok(())
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = (address, length);
+        0
+    }
+}
+}
+
+kernel_abi! {
+/// It is called under a spinlock: nothing here waits for a guest process or takes a lock.
+fn kernel_empty(address: u64, length: u64) -> u64 {
+    #[cfg(windows)]
+    return own_memory(address, length, |window, at, len| {
+        window.empty(at, len)?;
+        #[cfg(feature = "counts")]
+        crate::pressure::trial::given_back(address, length);
+        Ok(())
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = (address, length);
+        0
+    }
+}
+}
+
+kernel_abi! {
 fn file_rest(at: u64, length: u64) {
     if cfg!(feature = "counts") {
         use std::sync::atomic::AtomicU64;
@@ -4999,6 +5039,7 @@ fn run_from(
         cleared_as_one: dsx_files::folder::CLEARED_AS_ONE,
         memory_tries: crate::fault::reports_are_long().into(),
         empties_for_all: Pool::EMPTIES_FOR_ALL.into(),
+        kernel_undefined: cfg!(windows).into(),
     };
     let pages_of_files = Shown::new(memory.clone());
     SHOWN.store(

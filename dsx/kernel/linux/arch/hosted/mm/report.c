@@ -197,11 +197,13 @@ int __wrap___isolate_free_page(struct page *page, unsigned int order)
 	if (!reporting_now() && hosted_records_inside(page, order))
 		return 0;
 	pages = __real___isolate_free_page(page, order);
-	if (pages && reporting_now())
+	if (pages && reporting_now()) {
 		atomic_long_add(pages, &held);
-	else if (pages)
+	} else if (pages) {
+		hosted_records_taken(page, order);
 		/* Compaction splits the block itself, to move pages into it. */
 		hosted_records_commit(page_to_pfn(page), 1UL << order);
+	}
 	return pages;
 }
 
@@ -210,7 +212,7 @@ void __wrap___putback_isolated_page(struct page *page, unsigned int order, int m
 	__real___putback_isolated_page(page, order, mt);
 	if (!reporting_now())
 		return;
-	hosted_records_put_back(page);
+	hosted_records_put_back(page, order);
 	atomic_long_sub(1L << order, &held);
 	/* Whoever sees the block in `returned` sees it gone from `held` (wait_for_reported()). */
 	smp_mb__after_atomic();

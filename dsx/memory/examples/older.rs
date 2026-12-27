@@ -10,6 +10,15 @@
 //!
 //!   older fill [<MiB to leave free>]
 //!
+//! On one that somebody uses it asks the same of its own pages alone, which are 112 MiB:
+//!
+//!   older own <minutes>
+//!
+//! It takes them out of its working set, at the lowest priority that memory has, and waits so many minutes, each of
+//! the two times, for Windows to put them away by itself. Windows does not say where a page of a section is that is in
+//! no working set, so each is timed as it is touched again: one that takes longer than 99 of 100 did that were in memory
+//! for certain was put away. Where memory is plentiful few or none are, and then what is read says nothing.
+//!
 //! What it finds does not make it fail.
 
 #[cfg(windows)]
@@ -25,15 +34,19 @@ fn main() {
 #[cfg(windows)]
 mod probe {
     use std::ptr::{null, null_mut};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, DiscardVirtualMemory, MapViewOfFile, SetProcessWorkingSetSizeEx,
         VirtualAlloc, VirtualFree, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         PAGE_READWRITE,
     };
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, ProcessMemoryPriority, SetProcessInformation,
+        MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_VERY_LOW,
+    };
 
     const PAGE: usize = 4096;
     /// Pages of each case.
@@ -166,13 +179,85 @@ mod probe {
         }
     }
 
+    /// How this process has its pages leave memory.
+    #[derive(Clone, Copy)]
+    enum Leaves {
+        /// By filling the computer's but for so many bytes.
+        Fill(u64),
+        /// By waiting for so long.
+        Waits(Duration),
+    }
+
+    /// How long the first touch of each page of a case takes, from `view` on.
+    fn touches(view: *const u8) -> Vec<Duration> {
+        let touch = |page: usize| {
+            let since = Instant::now();
+            // SAFETY: inside the case's part of the view.
+            unsafe { view.add(page * PAGE).read_volatile() };
+            since.elapsed()
+        };
+        (0..PAGES).map(touch).collect()
+    }
+
+    /// Takes every page of this process out of its working set. What was in one stays in memory.
+    fn lets_go() {
+        // SAFETY: only the working set is emptied.
+        unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    }
+
+    /// How long the touch of a page takes at most that is in memory and in no working set: all but one of a hundred
+    /// of those that begin at `view`, which were just written.
+    fn in_memory(view: *const u8) -> Duration {
+        lets_go();
+        let mut took = touches(view);
+        took.sort();
+        took[PAGES - PAGES / 100]
+    }
+
+    /// Has the pages leave memory, by which way that is.
+    fn leave(how: Leaves) {
+        match how {
+            Leaves::Fill(leave) => leave_memory(leave),
+            Leaves::Waits(long) => {
+                lets_go();
+                std::thread::sleep(long);
+            }
+        }
+    }
+
+    /// Touches each page of `case`, which begins at `view`, and says how many had left memory.
+    fn say_away(case: Case, view: *const u8, most: Duration) {
+        let took = touches(view);
+        let away = took.iter().filter(|&&took| took > most).count();
+        println!("{case:?}: {away} of {PAGES} pages took longer than {most:?}, as one in memory does at most");
+    }
+
     pub fn main() {
         let mut words = std::env::args().skip(1);
-        if words.next().as_deref() != Some("fill") {
-            println!("this fills the computer's memory: older fill [<MiB to leave free>]");
-            return;
+        let (what, number) = (words.next(), words.next().and_then(|it| it.parse().ok()));
+        let how = match (what.as_deref(), number) {
+            (Some("fill"), leave) => Leaves::Fill(leave.unwrap_or(256) << 20),
+            (Some("own"), Some(minutes)) => Leaves::Waits(Duration::from_secs(minutes * 60)),
+            _ => {
+                println!("older own <minutes>, or for a computer that nobody uses, whose memory it fills: older fill [<MiB to leave free>]");
+                return;
+            }
+        };
+        if let Leaves::Waits(_) = how {
+            let lowest = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_VERY_LOW,
+            };
+            // SAFETY: a structure of the size that is said, of this process alone.
+            let done = unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessMemoryPriority,
+                    (&raw const lowest).cast(),
+                    size_of_val(&lowest) as u32,
+                )
+            };
+            assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
         }
-        let leave = words.next().map_or(256, |it| it.parse().unwrap()) << 20;
         let len = CASES.len() * PAGES * PAGE;
         // SAFETY: a new section of the paging file.
         let section = unsafe {
@@ -192,9 +277,11 @@ mod probe {
         for at in 0..CASES.len() {
             write(of(one, at), 1);
         }
-        leave_memory(leave);
+        let most = in_memory(of(one, 0));
+        leave(how);
         for (at, case) in CASES.into_iter().enumerate() {
             let its = of(one, at);
+            say_away(case, its, most);
             match case {
                 Case::OtherView => write(of(other, at), 2),
                 Case::ZeroedFirst => write(its, 0),
@@ -220,8 +307,9 @@ mod probe {
                 _ => {}
             }
         }
-        leave_memory(leave);
+        leave(how);
         for (at, case) in CASES.into_iter().enumerate() {
+            say_away(case, of(one, at), most);
             println!("{case:?}: {}", said(read(of(one, at))));
         }
     }

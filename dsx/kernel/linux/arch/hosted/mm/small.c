@@ -54,8 +54,11 @@
 
 /* Blocks that are off the allocator's lists at once, as many as reporting takes. */
 #define AT_ONCE		32
-/* Blocks looked at before the zone's lock is let go, so that nobody waits long for it. */
-#define LOOK_AT		1024
+/*
+ * Blocks looked at before the zone's lock is let go, so that nobody waits long for it. A kernel that ends where such
+ * a list is wrong looks at fewer: the list is turned each time, and that is what goes wrong or not.
+ */
+#define LOOK_AT		(IS_ENABLED(CONFIG_HOSTED_TEST_PAGES_USED) ? 32 : 1024)
 /* The part of the pages of processes that has to end for a pass, and the least that is worth one. */
 #define REAL_SHARE	32
 #define LEAST		((unsigned long)(SZ_1M >> PAGE_SHIFT))
@@ -341,13 +344,17 @@ void hosted_small_test(void)
 
 static int small_show(struct seq_file *out, void *unused)
 {
+	unsigned long records, records_ns, records_longest;
+
+	hosted_records_emptied(&records, &records_ns, &records_longest);
 	/* The host is asked once for each block. */
-	seq_printf(out, "passes %lu\nasked_by_ends %lu\nasked_by_rest %lu\nasked_by_host %lu\nasked_by_shortage %lu\nblocks %lu\npages %lu\nlooked_at %lu\nlast_us %lu\nlongest_us %lu\nstack_pages %lu\nclosed %lu\nclose_us %lu\nmade_again %lu\nstacks_us %lu\nstack_longest_ns %lu\nrefused %lu\n",
+	seq_printf(out, "passes %lu\nasked_by_ends %lu\nasked_by_rest %lu\nasked_by_host %lu\nasked_by_shortage %lu\nblocks %lu\npages %lu\nlooked_at %lu\nlast_us %lu\nlongest_us %lu\nstack_pages %lu\nclosed %lu\nclose_us %lu\nmade_again %lu\nstacks_us %lu\nstack_longest_ns %lu\nrefused %lu\nrecords_under_lock %lu\nrecords_us %lu\nrecords_longest_ns %lu\n",
 		   done.passes, atomic_long_read(&asked_by_ends), atomic_long_read(&asked_by_rest),
 		   atomic_long_read(&asked_by_host), atomic_long_read(&asked_by_shortage),
 		   done.blocks, done.pages, done.looked, done.last_us, done.longest_us,
 		   hosted_stacks_given(), done.closed, done.close_us, hosted_pieces_again(),
-		   hosted_stacks_us(), hosted_stacks_longest_ns(), done.refused);
+		   hosted_stacks_us(), hosted_stacks_longest_ns(), done.refused, records,
+		   records_ns / NSEC_PER_USEC, records_longest);
 	return 0;
 }
 
