@@ -20,3 +20,8 @@ if [ "$status" -ne 0 ] || ! grep -qaF "walks: memory that came in runs is as any
   echo "memory that came in runs is not as any other, or there was more of it than there may be" >&2
   exit 1
 fi
+# A Linux host says itself which pages take its memory.
+if [ "$(uname -s)" = Linux ] && ! grep -qaF "shared memory that came and that nobody touched 0 take memory" "$said"; then
+  echo "shared memory that nobody touched takes memory of the host's" >&2
+  exit 1
+fi

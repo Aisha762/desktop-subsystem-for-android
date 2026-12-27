@@ -48,7 +48,7 @@ static inline void hosted_resident_say(void)
  * Gives the host the pages of sleeping threads' kernel stacks that hold nothing (mm/stacks.c), and says
  * how many it was given in all.
  */
-void hosted_stacks_give_back(void);
+void hosted_stacks_give_back(bool again);
 unsigned long hosted_stacks_given(void);
 /* How long the last walk over the threads took, and the longest call to the host for one of them. */
 unsigned long hosted_stacks_us(void);
@@ -63,11 +63,6 @@ unsigned long hosted_away_closed(void);
 
 /* Tells the host of the free blocks below 2^`order` pages, if that was asked for (mm/small.c). */
 void hosted_small_give_back(unsigned int order);
-/*
- * Lets go of the slabs that hold no object, those that processors keep among them (mm/slabs.c). Their memory
- * is free when this returns.
- */
-void hosted_slabs_let_go(void);
 /* Has a pass over the small blocks follow, as nobody looks at the guest (mm/small.c). */
 void hosted_small_let_go(void);
 /* As that, at once: the kernel dropped pages because the host's memory is short (mm/shortage.c). */

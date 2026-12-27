@@ -13,6 +13,8 @@
 #   linux-locks
 #   build-android (the kernel with Android's options) -> windows-binder
 #   build-arm64 (the kernel for ARM64 hosts) -> linux-arm64, windows-arm64-kernel
+#   build, build-arm64 -> against, only when a commit to time this one against is given
+#   each builds the commits it is given itself, and starts at once
 #   build-macos (the ARM64 kernel for macOS, 16 KiB blocks for its own mappings): its image is
 #   for the Mac's package and for the test on a Mac with the hypervisor, which no runner has
 #   (macos-device).
@@ -31,6 +33,16 @@ on:
         type: boolean
         required: false
         default: false
+      against:
+        description: "A branch or commit to time this one against, by turns on the same Linux runners (empty: none)"
+        type: string
+        required: false
+        default: ""
+      each:
+        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
+        type: string
+        required: false
+        default: ""
       spawns_only:
         description: "Only build the kernel for Windows on x64 and start thousands of children on it"
         type: boolean
@@ -44,6 +56,16 @@ on:
         type: boolean
         required: false
         default: false
+      against:
+        description: "A branch or commit to time this one against, by turns on the same Linux runners (empty: none)"
+        type: string
+        required: false
+        default: ""
+      each:
+        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
+        type: string
+        required: false
+        default: ""
       spawns_only:
         description: "Only build the kernel for Windows on x64 and start thousands of children on it"
         type: boolean
@@ -246,6 +268,15 @@ jobs:
         working-directory: dsx
         run: cargo test -q --no-fail-fast -p dsx-kernel -p dsx-memory -p dsx-process -p dsx-files -p dsx-syscall -p dsx-hal -p dsx-proxy
 
+      # What a host's kernel tells a thread of a page that was changed from outside is its own, and
+      # each processor's. It is printed, also where the kernel has no such thing.
+      - name: Change a process's memory from outside
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          uname -r
+          cargo test -q -p dsx-memory --test outside -- --nocapture
+
       # The installed service starts a container for another user with few of root's privileges.
       # What it does for the guest from outside has to work with those.
       - name: Set a guest thread's breakpoints as the service does
@@ -360,6 +391,7 @@ jobs:
             fr49_a_guest_program_runs_in_its_own_host_process_on_linux \
             fr21_what_guest_programs_wrote_last_outlives_the_kernel_and_the_next_boot_has_it \
             fr28_a_guest_program_listens_at_a_port_the_host_has_at_localhost \
+            nfr1_a_change_of_memory_wakes_no_other_thread \
             fr49_a_passed_call_finds_the_programs_memory_and_a_wake_its_thread_wherever_the_page_is \
             fr49_a_guest_program_on_linux_reads_the_hosts_time_without_a_call
           # The memory of a device, which only the host's kernel maps, for a process and its child.
@@ -379,6 +411,51 @@ jobs:
           DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
             DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
             cargo test -q -p dsx-process --test exec_linux -- --ignored --nocapture --test-threads=1
+
+      # Another run of a guest process's program asks the host for names and the ways through
+      # proxies. The step prints how much longer the question that starts it takes.
+      - name: Ask names for a guest process
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_PROCESS_HOST="$PWD/target/release/dsx-process-host" \
+            cargo test -q -p dsx-process --test answers_linux --test errands_linux -- --nocapture --test-threads=1
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            fr28_a_guest_program_on_linux_has_names_answered \
+            fr28_a_guest_program_hears_at_once_that_who_answers_names_died
+
+      # What a guest process holds while its program waits, as the host's /proc shows it: no
+      # descriptor of the kernel's memory, and nothing it can write that says where its memory is.
+      - name: Look at what a guest process holds
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            fr49_a_guest_process_has_no_descriptor_of_the_kernels_memory \
+            fr49_a_guest_process_cannot_write_the_queue_of_changes_or_the_books \
+            fr52_a_guest_process_shows_its_program_nothing_of_the_kernels_memory \
+            nfr5_what_the_host_has_for_a_thread_goes_after_its_end \
+            nfr1_a_file_is_handed_over_only_for_calls_that_name_a_place_in_it \
+            nfr1_what_works_for_the_kernel_is_not_put_behind_with_its_process
+
+      # Printed, not held to a bound: a runner's times are compared with another build's.
+      - name: Measure calls, faults, processes and threads
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            nfr1_what_calls_faults_processes_and_threads_take_is_measured \
+            nfr1_what_a_guest_threads_filter_takes_is_measured \
+            nfr1_what_a_guest_process_that_waits_holds_is_measured
 
       # The kernel's own first program, tests/init.S, in guest processes of this host: processes,
       # threads, signals, memory, files, disks and the network, with the lines the Windows job
@@ -462,6 +539,216 @@ jobs:
             ~/.cargo/git
             dsx/target
           key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+  # What the kernel's answers cost with this commit and with another one, by turns on one computer. Two
+  # runners of the same name may have other processors, and a time of one says nothing of the other's.
+  against:
+    name: Time the kernel against another commit (linux, ${{ matrix.name }})
+    if: inputs.against != ''
+    needs: [build, build-arm64]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            runner: ubuntu-latest
+            image: core-kernel-image
+            arch: ""
+            config: dsx/kernel/linux/tests/init.config
+            ccache: build
+          - name: arm64
+            runner: ubuntu-24.04-arm
+            image: core-kernel-arm64-image
+            arch: arm64
+            config: dsa/kernel/hosted.config
+            ccache: build-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      DSX_KERNEL_ARCH: ${{ matrix.arch }}
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-other
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/other/${{ matrix.config }}
+      DSX_KERNEL_TEST_INIT: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 400M
+      KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
+      KBUILD_BUILD_USER: dsx
+      KBUILD_BUILD_HOST: ci
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Take the other commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.against }}
+          path: other
+
+      - name: Install the build tools
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/apt-update.sh" -q
+          sudo apt-get install -y -q clang lld llvm flex bison bc libelf-dev pahole ccache cpio
+
+      - name: Take the kernel's source from the cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/src
+          key: core-kernel-source-${{ hashFiles('other/dsx/kernel/linux/revision') }}
+
+      - name: Take the compiler's cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: core-kernel-ccache-${{ matrix.ccache }}-${{ hashFiles('other/dsx/kernel/linux/revision') }}-other
+          restore-keys: |
+            core-kernel-ccache-${{ matrix.ccache }}-${{ hashFiles('other/dsx/kernel/linux/revision') }}-
+
+      - name: Build the other commit's kernel
+        working-directory: other
+        run: |
+          git log -1 --format='against %h %s'
+          bash .github/scripts/kernel/core-build.sh setup
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH" DSX_KERNEL_SRC="$GITHUB_WORKSPACE/.scratch/kernel-core/src"
+          dsx/kernel/linux/build.sh config
+          bash .github/scripts/kernel/core-build.sh build
+
+      - name: Download this commit's kernel
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.image }}
+          path: .scratch/kernel-core/out-this
+
+      - name: Build the programs of both
+        run: |
+          for folder in dsx other/dsx; do
+            (
+              cd "$folder"
+              cargo build -q --release -p dsx-process --bin dsx-process-kernel
+              cargo rustc -q --release -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+            )
+          done
+          cd dsx
+          cargo test -q -p dsx-process --test guest_linux --no-run
+
+      - name: Time both by turns
+        working-directory: dsx
+        run: |
+          lscpu | grep -E "Model name|^CPU\(s\)" || true
+          bash ../.github/scripts/kernel/against.sh "$GITHUB_WORKSPACE/.scratch/kernel-core/out-this" \
+            "$DSX_KERNEL_OUT" "$GITHUB_WORKSPACE/other/dsx" "$RUNNER_TEMP/against"
+          { echo "### ${{ matrix.name }}"; cat "$RUNNER_TEMP/against/compared.txt"; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload what was timed
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-kernel-against-${{ matrix.name }}
+          path: ${{ runner.temp }}/against/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Which of several commits a failure came with that shows only now and then: each is built with its own
+  # tests, on a runner of its own, and its first program runs many times. All of them run to the end, and
+  # how often each kind of failure came is in the job's summary.
+  each:
+    name: Run the first program many times (linux, arm64, ${{ matrix.commit }})
+    if: inputs.each != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(inputs.each) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    env:
+      DSX_KERNEL_ARCH: arm64
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
+      DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
+      DSX_KERNEL_TEST_INIT: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPRESS: "1"
+      CCACHE_MAXSIZE: 400M
+      KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
+      KBUILD_BUILD_USER: dsx
+      KBUILD_BUILD_HOST: ci
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Take the commit
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: |
+          cp .github/scripts/kernel/many-times.sh "$RUNNER_TEMP/many-times.sh"
+          git checkout -q --detach "$COMMIT"
+          git log -1 --format='%h %s'
+
+      - name: Install the build tools
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ci/apt-update.sh" -q
+          sudo apt-get install -y -q clang lld llvm flex bison bc libelf-dev pahole ccache erofs-utils cpio e2fsprogs dmsetup
+
+      - name: Install Rust
+        run: |
+          if ! command -v cargo > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Take the kernel's source from the cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/src
+          key: core-kernel-source-${{ hashFiles('dsx/kernel/linux/revision') }}
+
+      - name: Take the compiler's cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .scratch/kernel-core/ccache
+          key: core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-each
+          restore-keys: |
+            core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-
+
+      - name: Build the kernel and what its first program uses
+        run: |
+          bash .github/scripts/kernel/core-build.sh setup
+          export PATH="$RUNNER_TEMP/ccache-bin:$PATH"
+          dsx/kernel/linux/build.sh config
+          bash .github/scripts/kernel/core-build.sh build
+          bash dsx/kernel/linux/tests/disk.sh "$DSX_KERNEL_OUT/test-init/init" "$DSX_KERNEL_OUT/disk.erofs" "$DSX_KERNEL_OUT/first.cpio" "$DSX_KERNEL_OUT/data.img" "$DATA_KEY"
+
+      - name: Build the programs
+        working-directory: dsx
+        run: |
+          cargo build -q --release -p dsx-process --bin dsx-process-kernel
+          cargo rustc -q --release -p dsx-process --bin dsx-process-host -- -C target-feature=+crt-static
+          cargo build -q -p dsx-process --example echo
+
+      - name: Run the first program many times
+        working-directory: dsx
+        env:
+          COMMIT: ${{ matrix.commit }}
+        run: bash "$RUNNER_TEMP/many-times.sh" "$DSX_KERNEL_OUT" 25 "$RUNNER_TEMP/times"
+
+      - name: Upload what the failed runs said
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-kernel-each-${{ matrix.commit }}
+          path: ${{ runner.temp }}/times/*.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
   # The kernel for ARM64 hosts, built on an ARM64 runner: the kernel is the host processor's own
   # code, so it is compiled natively there, as the x86-64 one is on x86-64.
@@ -812,6 +1099,15 @@ jobs:
         working-directory: dsx
         run: cargo test -q --no-fail-fast -p dsx-kernel -p dsx-memory -p dsx-process -p dsx-files -p dsx-syscall -p dsx-hal -p dsx-proxy
 
+      # What a host's kernel tells a thread of a page that was changed from outside is its own, and
+      # each processor's. It is printed, also where the kernel has no such thing.
+      - name: Change a process's memory from outside
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        run: |
+          uname -r
+          cargo test -q -p dsx-memory --test outside -- --nocapture
+
       # The installed service starts a container for another user with few of root's privileges.
       # What it does for the guest from outside has to work with those.
       - name: Set a guest thread's breakpoints as the service does
@@ -846,6 +1142,7 @@ jobs:
             fr49_a_guest_program_runs_in_its_own_host_process_on_linux \
             fr21_what_guest_programs_wrote_last_outlives_the_kernel_and_the_next_boot_has_it \
             fr28_a_guest_program_listens_at_a_port_the_host_has_at_localhost \
+            nfr1_a_change_of_memory_wakes_no_other_thread \
             fr49_a_passed_call_finds_the_programs_memory_and_a_wake_its_thread_wherever_the_page_is
           # The memory of a device, which only the host's kernel maps, for a process and its child.
           DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
@@ -864,6 +1161,56 @@ jobs:
           DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
             DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
             cargo test -q -p dsx-process --test exec_linux -- --ignored --nocapture --test-threads=1
+
+      # Another run of a guest process's program asks the host for names and the ways through
+      # proxies. The step prints how much longer the question that starts it takes.
+      - name: Ask names for a guest process
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_PROCESS_HOST="$PWD/target/release/dsx-process-host" \
+            cargo test -q -p dsx-process --test answers_linux --test errands_linux -- --nocapture --test-threads=1
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            fr28_a_guest_program_on_linux_has_names_answered \
+            fr28_a_guest_program_hears_at_once_that_who_answers_names_died
+
+      - name: Have a program write much new memory in order
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: bash ../.github/scripts/kernel/walks.sh "$DSX_KERNEL_OUT" "$RUNNER_TEMP/walks.txt" timeout 120 target/release/dsx-process-kernel
+
+      # What a guest process holds while its program waits, as the host's /proc shows it: no
+      # descriptor of the kernel's memory, and nothing it can write that says where its memory is.
+      - name: Look at what a guest process holds
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            fr49_a_guest_process_has_no_descriptor_of_the_kernels_memory \
+            fr49_a_guest_process_cannot_write_the_queue_of_changes_or_the_books \
+            fr52_a_guest_process_shows_its_program_nothing_of_the_kernels_memory \
+            nfr5_what_the_host_has_for_a_thread_goes_after_its_end \
+            nfr1_a_file_is_handed_over_only_for_calls_that_name_a_place_in_it \
+            nfr1_what_works_for_the_kernel_is_not_put_behind_with_its_process
+
+      # Printed, not held to a bound: a runner's times are compared with another build's.
+      - name: Measure calls, faults, processes and threads
+        if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
+        working-directory: dsx
+        run: |
+          DSX_TEST_KERNEL_IMAGE="$DSX_KERNEL_OUT/vmlinux" \
+            DSX_TEST_PROCESS_KERNEL="$PWD/target/release/dsx-process-kernel" \
+            cargo test -q -p dsx-process --test guest_linux -- --ignored --exact --nocapture \
+            --test-threads=1 \
+            nfr1_what_calls_faults_processes_and_threads_take_is_measured \
+            nfr1_what_a_guest_threads_filter_takes_is_measured \
+            nfr1_what_a_guest_process_that_waits_holds_is_measured
 
       # The kernel's own first program, tests/init_arm64.S, in guest processes of this host: processes,
       # threads, signals, memory, files, disks and the network, with the lines the Windows job
@@ -2320,13 +2667,6 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
-          # Slabs with no object in them go back when nobody looks at the guest.
-          if ! grep -a "hosted_slabs: PASSED" "$RUNNER_TEMP/tests.txt"; then
-            echo "slabs with no object stayed, or an object was lost" >&2
-            grep -a "hosted_slabs" "$RUNNER_TEMP/tests.txt" || true
-            tail -n 24 "$RUNNER_TEMP/tests.txt"
-            exit 1
-          fi
           # A page table that became empty goes back while its process runs.
           if ! grep -a "hosted_table: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "an empty page table stayed, or its memory did not go back" >&2
@@ -2345,6 +2685,13 @@ jobs:
           if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a page that was written is taken for one that holds nothing" >&2
             grep -a "hosted_marks" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+          # New pages that processes share come many at a time, and hold nothing that was there before.
+          if ! grep -a "hosted_shares: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "new pages to share are not zeros, or take memory before they are touched" >&2
+            grep -a "hosted_shares" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
@@ -2446,6 +2793,13 @@ jobs:
           if ! grep -a "hosted_program: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "the name of a process did not hold, or somebody gave one who may not" >&2
             grep -a "hosted_program" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+          # The host hears what each process is to the user, and which of the system's carry the sound.
+          if ! grep -a "hosted_states: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "the host was told of a process as something it is not" >&2
+            grep -a "hosted_states" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
