@@ -26,13 +26,20 @@ static inline bool hosted_records_inside(struct page *page, unsigned int order)
 {
 	return false;
 }
+
+static inline void hosted_records_emptied(unsigned long *calls, unsigned long *ns, unsigned long *longest)
+{
+	*calls = *ns = *longest = 0;
+}
 #else
 int hosted_records_start(unsigned long pages);
 int hosted_records_later(unsigned long start, unsigned long end);
 bool hosted_records_commit(unsigned long pfn, unsigned long count);
 unsigned long hosted_records_again(void);
 void hosted_records_unused_told(void);
-void hosted_records_put_back(struct page *page);
+void hosted_records_put_back(struct page *page, unsigned int order);
+void hosted_records_taken(struct page *page, unsigned int order);
+void hosted_records_emptied(unsigned long *calls, unsigned long *ns, unsigned long *longest);
 long hosted_records_give_back(struct page *page, unsigned int order);
 unsigned long hosted_records_there(void);
 void hosted_records_ready(struct page *page, unsigned int order);

@@ -266,7 +266,7 @@ impl Tables {
     /// Gives the host back the memory of the `len` bytes from `at`, whole pages, which nobody
     /// touches. Names the pieces that other processes are to let go of, by their places in the table
     /// and with the numbers they had: they have others from now on, as
-    /// [`Section::empty_for_all`] says. Also a piece with no page left stays until
+    /// [`Section::renumber_all`] says. Also a piece with no page left stays until
     /// [`Tables::release`]. If it went now and another came in its place, a process that has yet to
     /// let go of it would read there what the table said before.
     pub(crate) fn let_go(&self, at: u64, len: u64) -> Result<Vec<(u64, u64)>> {
@@ -1263,10 +1263,11 @@ impl Section {
     ///
     /// The piece stays also when all of it is given back. This process may still read there, and finds
     /// nothing that it can go by ([`Section::empty_part`]). Nothing says to have it be there first.
-    pub(crate) fn empty_for_all(&self, at: u64, len: u64) -> Result<Vec<(u64, u64)>> {
-        self.empty(at, len)?;
+    ///
+    /// [`Section::empty`] does the first part.
+    pub(crate) fn renumber_all(&self, at: u64, len: u64) -> Vec<(u64, u64)> {
         let parts = at / PART..(at + len).div_ceil(PART);
-        Ok(parts.filter_map(|part| self.renumber(part)).collect())
+        parts.filter_map(|part| self.renumber(part)).collect()
     }
 
     /// Gives the piece of part `part`, if it has one, another number, and names it by the one it had.

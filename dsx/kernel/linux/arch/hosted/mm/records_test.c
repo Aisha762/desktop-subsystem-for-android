@@ -354,6 +354,20 @@ static int __init records_test(void)
 	if (!owners_come_and_go(page, order))
 		failed = true;
 	__free_pages(page, order);
+	/* Those of a part of a page block go too, the three pages behind the first. */
+	page = alloc_pages(GFP_KERNEL | __GFP_NOWARN, 8);
+	if (page) {
+		if (pageblock_order > 8 && hosted_records_give_back(page, 8) != 3) {
+			pr_info("hosted_memory: the records of 256 pages did not go back\n");
+			failed = true;
+		}
+		hosted_records_ready(page, 8);
+		__free_pages(page, 8);
+	}
+	page = alloc_pages(GFP_KERNEL | __GFP_NOWARN, order);
+	if (!page)
+		return 0;
+	__free_pages(page, order);
 	if (!stays_whole(page, order)) {
 		pr_info("hosted_memory: a part of a free block was taken for a free one\n");
 		failed = true;

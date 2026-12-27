@@ -1449,6 +1449,17 @@ struct hosted_host {
 	 * that is made to be tested knows anything, and any other writes nothing. The calling task may sleep.
 	 */
 	unsigned long (*page_said)(unsigned long space, unsigned long address, unsigned long at, char *text, unsigned long capacity);
+	/*
+	 * 1 where what is in memory that kernel_free takes is undefined (Windows): zeros, what was there, or anything that was
+	 * ever there. The kernel gives back what others may look at in two steps then. kernel_apart has no guest process
+	 * have the `length` bytes from `address` any more, and leaves them and what is in them to the kernel. kernel_empty
+	 * takes their memory, and what is in them, as kernel_free does, and waits for nobody: the kernel calls it under a
+	 * spinlock. A process that took them up in between keeps the host from having the memory back until it lets go of
+	 * them. Each returns 0 when the host could not.
+	 */
+	unsigned long kernel_undefined;
+	unsigned long (*kernel_apart)(unsigned long address, unsigned long length);
+	unsigned long (*kernel_empty)(unsigned long address, unsigned long length);
 };
 
 #endif
