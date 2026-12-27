@@ -54,6 +54,41 @@ const GOES_IN: Duration = Duration::from_secs(1);
 /// The descriptor a channel has no use for in its handles: one file is all it needs.
 const NONE: usize = usize::MAX;
 
+/// A call of the host's, by its number and its arguments.
+pub type Order = (libc::c_long, [u64; 6]);
+
+impl super::Channel {
+    /// Answers the thread as [`super::Channel::reply`] does, but another thread of its process tells it that
+    /// the answer is there, with the two calls this returns, one after the other, once it did what the thread is
+    /// to find done. `at` is where the process has the channel. Until then the thread waits as it does for any
+    /// answer.
+    ///
+    /// The first call says that the answer is there, and the second wakes the thread if it sleeps. A thread that
+    /// saw the answer by itself in between may wait for its next one by then: it looks once more, and sleeps on.
+    ///
+    /// The first call looks at nothing that was there before. So this is for a kernel's side that closes the
+    /// channel of such a thread only as its process ends.
+    pub fn answer_later(&self, reply: super::Reply, at: u64) -> [Order; 2] {
+        self.lay(&reply);
+        let word = |offset: usize| at + offset as u64;
+        let state = word(std::mem::offset_of!(Slot, state));
+        let asleep = word(std::mem::offset_of!(Slot, caller_asleep));
+        [
+            store_and_wake(state, super::ANSWERED),
+            store_and_wake(asleep, 0),
+        ]
+    }
+}
+
+/// The call that stores `value` in the word at `word` and wakes who waits on it.
+fn store_and_wake(word: u64, value: u32) -> Order {
+    // FUTEX_OP_SET with `value`, and a comparison that no value here passes (FUTEX_OP_CMP_EQ with the largest
+    // number there is), after which nobody else is woken.
+    let store = u64::from(value) << 12 | 0xfff;
+    let how = libc::FUTEX_WAKE_OP as u64;
+    (libc::SYS_futex, [word, how, 1, 0, word, store])
+}
+
 /// Whose a channel's page is.
 enum Page {
     /// Of a file of its own, by this descriptor. Both are this value's.

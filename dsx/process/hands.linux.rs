@@ -27,7 +27,7 @@ use crate::layout::{
 use dsx_memory::calls::{move_whole_or_by_page, protection, within_file, NO_ACCESS};
 use dsx_memory::outside::Outside;
 use dsx_memory::{Access, Calls, Looked, Peer, Pool, Room, Shows};
-use dsx_syscall::channel::Socket;
+use dsx_syscall::channel::{Order, Socket};
 use dsx_syscall::pass::Filters;
 use dsx_syscall::trap::CODE_AT;
 use std::collections::{BTreeMap, BTreeSet};
@@ -300,6 +300,21 @@ impl Mapper {
         }
         self.errands().leave_quietly(RINGS);
         Ok(())
+    }
+
+    /// Has the calls made that wait, and then `orders`, and does not wait for any. The bell rings when one
+    /// fails, after which none is made: [`Mapper::left`] says why.
+    pub(crate) fn leaves(&self, orders: &[Order]) -> Result<()> {
+        for &(number, arguments) in orders {
+            self.errands().later(number, arguments)?;
+        }
+        self.errands().leave_quietly(RINGS);
+        Ok(())
+    }
+
+    /// What came of the calls that were left ([`Errands::left`]).
+    pub(crate) fn left(&self) -> Result<()> {
+        self.errands().left().map(drop)
     }
 
     /// The thread's own number at the host.
@@ -833,6 +848,7 @@ mod tests {
     use dsx_memory::calls::empty_file;
     use dsx_memory::{AddressSpace, Change};
     use dsx_syscall::pass::{bpf, Instruction, VERDICT_ALLOW};
+    use dsx_syscall::{Channel, Reply, Request};
     use std::sync::atomic::AtomicU32;
 
     const POOL_LEN: u64 = 64 * PAGE;
@@ -982,6 +998,82 @@ mod tests {
         fn end(self) {
             ends(self.mapper.errands());
         }
+    }
+
+    /// A thread that waits for the kernel is told its answer by the one that maps, once what it is to find
+    /// there is mapped. The kernel's process wakes that one once and waits for nobody, whether the thread is
+    /// awake or asleep by then.
+    #[test]
+    fn nfr1_a_thread_is_answered_by_the_one_that_maps_for_it() {
+        let mut it = mapped();
+        let flags = libc::MAP_SHARED | libc::MAP_ANONYMOUS;
+        let both = libc::PROT_READ | libc::PROT_WRITE;
+        // SAFETY: new memory for the channel, which stays.
+        let place =
+            unsafe { libc::mmap(std::ptr::null_mut(), CHANNEL as usize, both, flags, -1, 0) };
+        assert_ne!(place, libc::MAP_FAILED);
+        let place = place as u64;
+        // SAFETY: the page is mapped for as long as the test runs, for both sides of the channel.
+        let side = move || unsafe { Channel::mapped(place, Channel::SPIN) };
+        let kernel = side();
+        let at = it.at;
+        let thread = std::thread::spawn(move || {
+            let thread = side();
+            for page in 0..32 {
+                let asked = thread.request(Request::Start { place: page });
+                assert_eq!(asked, Some(Reply::Return(u64::from(page) + 7)));
+                // SAFETY: the kernel's side had the page mapped before the answer came.
+                let found = unsafe { ((at + u64::from(page) * PAGE) as *const u8).read_volatile() };
+                assert_eq!(found, page as u8 + 1);
+            }
+        });
+        for page in 0..32u32 {
+            assert_eq!(kernel.next(), Some(Request::Start { place: page }));
+            if page % 2 == 1 {
+                // Long enough for the thread to sleep.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let from = u64::from(page) * PAGE;
+            it.pool.write(from, &[page as u8 + 1]).unwrap();
+            let change = Change::Map {
+                guest: at + from,
+                pages: 1,
+                at: from,
+                access: Access::READ_WRITE,
+            };
+            assert!(it.space.only_adds(&[change]));
+            it.space.apply_unfinished(&[change]).unwrap();
+            // SAFETY: the page stays mapped for as long as the test runs.
+            let turn = unsafe { &*(turn_at(it.pages_at) as *const AtomicU32) };
+            let before = turn.load(Ordering::SeqCst);
+            let answer = Reply::Return(u64::from(page) + 7);
+            it.mapper
+                .leaves(&kernel.answer_later(answer, place))
+                .unwrap();
+            assert_eq!(turn.load(Ordering::SeqCst) - before, 1);
+            assert!(!it.space.only_adds(&[change]), "something is there now");
+        }
+        thread.join().unwrap();
+        it.mapper.left().unwrap();
+        it.end();
+    }
+
+    /// A change that fails keeps the answer after it from being given: the bell rings, and says why.
+    #[test]
+    fn nfr5_no_answer_is_given_after_a_change_that_failed() {
+        let it = mapped();
+        let word = room(PAGE);
+        // Nothing may be written there, so a store would fail too: the first one that fails is told.
+        let fails = (libc::SYS_mprotect, [1, PAGE, 0, 0, 0, 0]);
+        let never = (libc::SYS_munmap, [word, PAGE, 0, 0, 0, 0]);
+        it.mapper.leaves(&[fails, never]).unwrap();
+        let error = it.mapper.left().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        // The second was not made: the mapping is there still.
+        // SAFETY: the page is the test's own.
+        let there = unsafe { libc::msync(word as *mut _, PAGE as usize, libc::MS_ASYNC) };
+        assert_eq!(there, 0);
+        it.end();
     }
 
     /// How long a test waits for what happens at once, in milliseconds, before it fails.

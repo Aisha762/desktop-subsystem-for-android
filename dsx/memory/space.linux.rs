@@ -525,6 +525,40 @@ impl AddressSpace {
         changes: impl IntoIterator<Item = impl Borrow<Change>>,
         still: impl Fn() -> bool,
     ) -> Result<()> {
+        self.go_through(changes, still)?;
+        self.calls.finish()
+    }
+
+    /// Whether `changes` do nothing but map pages of the pool or of files where nothing is. Then nobody has to
+    /// wait for them but who is to use the pages: a thread that touches one before it is there faults, as it
+    /// did before the kernel mapped it, and none loses anything.
+    pub fn only_adds(&self, changes: &[Change]) -> bool {
+        let nothing_at = |guest, pages| {
+            self.runs.attached(guest, pages).next().is_none()
+                && self.parked.within_from(guest, pages, guest).is_none()
+        };
+        let adds = |change: &Change| match *change {
+            Change::Map {
+                guest, pages, at, ..
+            } => self.zeros != Some(at) && nothing_at(guest, pages),
+            Change::MapFile { guest, pages, .. } => nothing_at(guest, pages),
+            _ => false,
+        };
+        self.copied.is_none() && !changes.is_empty() && changes.iter().all(adds)
+    }
+
+    /// As [`AddressSpace::apply`], for changes that [`AddressSpace::only_adds`] says that of, and without the
+    /// last step: the calls were asked for, in their order, and whoever has them made waits for them or has
+    /// somebody hear of it ([`Calls::finish`]). The next changes come after them in any case.
+    pub fn apply_unfinished(&mut self, changes: &[Change]) -> Result<()> {
+        self.go_through(changes, || false)
+    }
+
+    fn go_through(
+        &mut self,
+        changes: impl IntoIterator<Item = impl Borrow<Change>>,
+        still: impl Fn() -> bool,
+    ) -> Result<()> {
         self.still = still();
         let mut changes = (changes.into_iter())
             .map(|change| *change.borrow())
@@ -593,7 +627,7 @@ impl AddressSpace {
         // The kernel's process looks for it on the shelf from here on.
         self.shelve_copied()?;
         self.still = false;
-        self.calls.finish()
+        Ok(())
     }
 
     /// Lets go of everything: nothing of the guest is mapped any more, and the process's own

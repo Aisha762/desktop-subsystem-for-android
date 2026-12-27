@@ -424,6 +424,28 @@ pub trait Process: Send + Sync + 'static {
         self.apply_where(still)
     }
 
+    /// As [`Process::apply_for`], for a thread that is answered next with [`Process::answers`]. Changes that only
+    /// add something, which nobody else waits for, need not be done yet as this returns: they are on their way
+    /// from that call on, or from [`Process::sets_off`].
+    fn apply_next(&self, thread: &Arc<Channel>, still: &dyn Fn() -> bool) -> Option<bool> {
+        self.apply_for(thread, still)
+    }
+
+    /// The thread on `_thread`, whose pages of the host's are `_pages`, is to have the answer `reply`: once what
+    /// [`Process::apply_next`] left is done, if it left something, and the process says so to the thread
+    /// itself. Else the answer comes back, to be given now.
+    fn answers(&self, _thread: &Channel, _pages: Range<u64>, reply: Reply) -> Option<Reply> {
+        Some(reply)
+    }
+
+    /// The thread is not answered after all: what was left is done now, and nobody waits for it.
+    fn sets_off(&self) {}
+
+    /// Whether changes that count as applied may still be on their way.
+    fn on_its_way(&self) -> bool {
+        false
+    }
+
     /// Has the process go on with another program, whose queue of changes is in `queue_pages` pages
     /// of the pool from `queue_at`, in place of its thread's [`Reply::Renew`]. Whether it does, `None`
     /// on a host where the thread does it.
@@ -1338,6 +1360,23 @@ impl<P: Process> Thread<P> {
         }
         self.ask(Reply::Apply, |it| (*it == Request::Applied).then_some(()))
             .is_some()
+    }
+
+    /// As [`Thread::apply_where`], for a thread that is answered next ([`Process::apply_next`]).
+    fn apply_next(&self, still: &dyn Fn() -> bool) -> bool {
+        match self.guest.apply_next(&self.channel, still) {
+            Some(applied) => applied,
+            None => self.apply_where(still),
+        }
+    }
+
+    /// What of `reply` the kernel's side is to say itself ([`Process::answers`]). `pages` is how many pages of
+    /// the host's a thread has.
+    fn answers(&self, pages: u64, reply: Reply) -> Option<Reply> {
+        match self.host_run(pages) {
+            Some(its) => self.guest.answers(&self.channel, its, reply),
+            None => Some(reply),
+        }
     }
 
     /// The thread is to send these calls to the kernel as well, from before its code runs on.
@@ -2895,7 +2934,7 @@ impl<H: Host> Guests<H> {
         // not applied: so who runs is seen here, or runs after.
         let still = || !self.runs_beside(&known.guest, processor);
         let caught_up = (self.space(space))
-            .is_some_and(|space| follow(&space, false, |_| true, |_| known.apply_where(&still)));
+            .is_some_and(|space| follow(&space, false, |_| true, |_| known.apply_next(&still)));
         if !caught_up {
             self.running().remove(&processor);
             return Left::Gone;
@@ -2903,6 +2942,7 @@ impl<H: Host> Guests<H> {
         // An interrupt that waits already is seen now, and the thread keeps what it is owed
         // for its next run.
         if waiting.load(Ordering::Acquire) != 0 {
+            known.guest.sets_off();
             self.running().remove(&processor);
             return Left::Interrupt;
         }
@@ -2912,6 +2952,7 @@ impl<H: Host> Guests<H> {
             _ => None,
         };
         if met.is_some() {
+            known.guest.sets_off();
             self.running().remove(&processor);
             return left(met.as_ref(), registers, &mut known.owed);
         }
@@ -2924,11 +2965,18 @@ impl<H: Host> Guests<H> {
         if self.host.runs_free() {
             if near {
                 (self.aways).keep(thread, &known, place, (Doing::Code, true));
-                known.channel.reply_near(reply);
+                if let Some(reply) = known.answers(self.host.host_thread_pages(), reply) {
+                    known.channel.reply_near(reply);
+                }
                 drop(known);
                 return self.stay(processor, thread, &whose, registers, waiting);
             }
-            (self.aways).let_it_go(thread, &known, place, reply, Doing::Code);
+            (self.aways).keep(thread, &known, place, (Doing::Code, false));
+            // Before it has its answer, as [`Channel::let_go`] does it.
+            known.channel.will_ring();
+            if let Some(reply) = known.answers(self.host.host_thread_pages(), reply) {
+                known.channel.reply(reply);
+            }
             self.running().remove(&processor);
             return Left::Away;
         }
@@ -4693,7 +4741,9 @@ fn follow<H: Host>(
         }
         // Whoever changes the memory from outside knows that nothing waits.
         if H::OUTSIDE && !its.behind() {
-            return true;
+            drop(its);
+            // Who only runs a thread need not wait for what comes on its way: a touch before that faults.
+            return !all || !guest.on_its_way() || ask(&guest);
         }
         let sent = its.files_full.then(|| guest.files_sent());
         let before = its.queue.as_ref().map(Changes::written);

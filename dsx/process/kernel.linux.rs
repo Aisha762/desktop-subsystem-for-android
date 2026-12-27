@@ -23,18 +23,18 @@ use crate::debug::{self, Ask, Words};
 use crate::errands::PAGES_LEN;
 use crate::handover::{begin as begin_with, pair_that_ends};
 use crate::hands::{Given, Leader, LeaderToBe, Mapper, RUNS_MOST};
-use crate::layout::{Layout, NO_SEQUENCES, PAGE, THREAD_PAGES};
+use crate::layout::{Layout, NO_SEQUENCES, PAGE, THREAD_CHANNEL, THREAD_PAGES};
 use crate::priority::Level;
 use crate::Start;
 use dsx_kernel::apart::Done;
 use dsx_kernel::links::{hear, Fetch, Fetched, Hearing, PipeEnd};
 use dsx_kernel::waits::{noted, Noted, Wait};
 use dsx_memory::calls::empty_file;
-use dsx_memory::{Access, AddressSpace, Changes, Empties, Peer, Pool, Room};
-use dsx_syscall::channel::{Channels, Frame, Socket};
+use dsx_memory::{Access, AddressSpace, Change, Changes, Empties, Peer, Pool, Room};
+use dsx_syscall::channel::{Channels, Frame, Order, Socket};
 use dsx_syscall::pass::{may_be_given, opened_within, Descriptors, Filters, DESCRIPTORS_LEN};
 use dsx_syscall::trap::{self, Waiting};
-use dsx_syscall::{Channel, Request};
+use dsx_syscall::{Channel, Reply, Request};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -372,6 +372,13 @@ struct Threads {
     level: Option<Level>,
 }
 
+/// Every change that counts as applied is done.
+const SETTLED: u8 = 0;
+/// Some only add something and are still to be asked of the process ([`Mapper::leaves`]).
+const LEFT: u8 = 1;
+/// The process was asked for them, and nobody waited for it.
+const ON_ITS_WAY: u8 = 2;
+
 /// The process's memory, as the kernel changes it.
 struct Held {
     space: AddressSpace,
@@ -413,6 +420,9 @@ struct Memory {
     leaving: Mutex<Vec<Leaving>>,
     /// The process has ended, and with it every thread.
     gone: AtomicBool,
+    /// Where changes are that count as applied: [`SETTLED`], [`LEFT`] or [`ON_ITS_WAY`]. It changes while the
+    /// memory is held.
+    late: AtomicU8,
     /// Heard once no more than [`LEAVING_MOST`] threads leave, after there were more.
     asked: Asked,
     /// The bell rang since somebody last looked who has left.
@@ -535,6 +545,14 @@ impl Memory {
                 Err(TryLockError::WouldBlock) => return fewer,
             };
             self.rang.store(false, Ordering::SeqCst);
+            // The bell also says that a change failed which nobody waits for, and a thread may wait for the
+            // answer that was to come after it.
+            if self.late.load(Ordering::SeqCst) == ON_ITS_WAY && self.mapper.idle() {
+                match self.mapper.left() {
+                    Ok(()) => self.late.store(SETTLED, Ordering::SeqCst),
+                    Err(error) => self.cannot("follow the kernel's changes of its memory", &error),
+                }
+            }
             if !held.taking.is_empty() {
                 let more = || locked(&self.leaving).iter().any(|it| it.channel.left());
                 if !self.mapper.idle() && !(more() && self.mapper.idle_or_rings()) {
@@ -766,6 +784,7 @@ impl Guest {
             }),
             leaving: Mutex::default(),
             gone: AtomicBool::new(false),
+            late: AtomicU8::new(SETTLED),
             asked: asked.clone(),
             rang: AtomicBool::new(false),
         });
@@ -1014,7 +1033,7 @@ impl Guest {
     /// then hold for all its threads, also for those whose code runs, which go on running. `false` when
     /// the process is gone, and with it whatever its threads had.
     pub fn settle(&self) -> bool {
-        self.apply(&mut self.memory.hold(Wait::Changes), &|| false)
+        self.apply(&mut self.memory.hold(Wait::Changes), &|| false, false)
     }
 
     /// The pool's page at `at` holds zeros for good ([`AddressSpace::zeros_at`]).
@@ -1022,15 +1041,32 @@ impl Guest {
         self.memory.hold(Wait::Changes).space.zeros_at(at);
     }
 
-    /// `still` as in [`AddressSpace::apply_where`].
-    fn apply(&self, held: &mut Held, still: &dyn Fn() -> bool) -> bool {
+    /// `still` as in [`AddressSpace::apply_where`]. With `leaves` changes that only add something are not waited
+    /// for: what is asked of the process waits for [`Mapper::leaves`] then, which the caller sees to.
+    fn apply(&self, held: &mut Held, still: &dyn Fn() -> bool, leaves: bool) -> bool {
         if held.over || held.ended {
             return false;
         }
         let Held { space, changes, .. } = held;
         #[cfg(feature = "settle-dump")]
         let (began, before) = (std::time::Instant::now(), changes.applied());
-        let applied = changes.apply(|taken| space.apply_where(taken, still));
+        let late = &self.memory.late;
+        let applied = changes.apply(|taken| {
+            if leaves {
+                let changes: Vec<Change> = taken.collect();
+                if space.only_adds(&changes) {
+                    // Before the queue says that they are applied.
+                    late.store(LEFT, Ordering::SeqCst);
+                    return space.apply_unfinished(&changes);
+                }
+                space.apply_where(&changes, still)?;
+            } else {
+                space.apply_where(taken, still)?;
+            }
+            // This waited for whatever was on its way too.
+            late.store(SETTLED, Ordering::SeqCst);
+            Ok(())
+        });
         #[cfg(feature = "settle-dump")]
         {
             let [passes, all, took] = &mut held.passes;
@@ -1045,6 +1081,30 @@ impl Guest {
                 false
             }
         }
+    }
+
+    /// Has what was left done, and `orders` after it, and waits for none of it. The caller holds the memory.
+    fn leaves(&self, orders: &[Order]) {
+        // Before: the bell that says that it failed is for one that is on its way.
+        self.memory.late.store(ON_ITS_WAY, Ordering::SeqCst);
+        if let Err(error) = self.memory.mapper.leaves(orders) {
+            self.cannot("follow the kernel's changes of its memory", &error);
+        }
+    }
+
+    /// Applies what is queued for the thread on `thread`, which waits. `leaves` as in [`Guest::apply`].
+    fn apply_by(&self, thread: &Arc<Channel>, still: &dyn Fn() -> bool, leaves: bool) -> bool {
+        // With another thread, that one could have something else mapped where the pages were before this
+        // one took them away. Only this one could have another made, and it waits.
+        let alone = locked(&self.started).ids.keys().eq([&key(thread)]);
+        let mut held = self.memory.hold(Wait::Changes);
+        if alone {
+            let goes: Arc<dyn Empties> = Arc::new(Lone(thread.clone()));
+            held.space.calls().goes_by(Some(goes));
+        }
+        let applied = self.apply(&mut held, still, leaves);
+        held.space.calls().goes_by(None);
+        applied
     }
 
     /// The process maps pages of the kernel's process's `file` from now on
@@ -1110,7 +1170,7 @@ impl Guest {
         if held.over {
             return;
         }
-        self.apply(&mut held, &|| false);
+        self.apply(&mut held, &|| false, false);
         held.over = true;
         self.memory.mapper.end();
         self.parting.stands.store(STOPS, Ordering::Release);
@@ -1245,21 +1305,44 @@ impl crate::guests::Process for Guest {
     }
 
     fn apply_where(&self, still: &dyn Fn() -> bool) -> Option<bool> {
-        Some(self.apply(&mut self.memory.hold(Wait::Changes), still))
+        Some(self.apply(&mut self.memory.hold(Wait::Changes), still, false))
     }
 
     fn apply_for(&self, thread: &Arc<Channel>, still: &dyn Fn() -> bool) -> Option<bool> {
-        // With another thread, that one could have something else mapped where the pages were before this
-        // one took them away. Only this one could have another made, and it waits.
-        let alone = locked(&self.started).ids.keys().eq([&key(thread)]);
-        let mut held = self.memory.hold(Wait::Changes);
-        if alone {
-            let goes: Arc<dyn Empties> = Arc::new(Lone(thread.clone()));
-            held.space.calls().goes_by(Some(goes));
+        Some(self.apply_by(thread, still, false))
+    }
+
+    fn apply_next(&self, thread: &Arc<Channel>, still: &dyn Fn() -> bool) -> Option<bool> {
+        Some(self.apply_by(thread, still, true))
+    }
+
+    fn answers(&self, thread: &Channel, pages: Range<u64>, reply: Reply) -> Option<Reply> {
+        let late = &self.memory.late;
+        // Mostly nothing was left, and nobody waits for who holds the memory.
+        if late.load(Ordering::SeqCst) != LEFT {
+            return Some(reply);
         }
-        let applied = self.apply(&mut held, still);
-        held.space.calls().goes_by(None);
-        Some(applied)
+        let _held = self.memory.hold(Wait::Changes);
+        // Somebody may have waited for it meanwhile, or left it with another thread's answer.
+        if late.load(Ordering::SeqCst) != LEFT {
+            return Some(reply);
+        }
+        let orders = thread.answer_later(reply, pages.start + THREAD_CHANNEL);
+        self.leaves(&orders);
+        None
+    }
+
+    fn sets_off(&self) {
+        if self.memory.late.load(Ordering::SeqCst) == LEFT {
+            let _held = self.memory.hold(Wait::Changes);
+            if self.memory.late.load(Ordering::SeqCst) == LEFT {
+                self.leaves(&[]);
+            }
+        }
+    }
+
+    fn on_its_way(&self) -> bool {
+        self.memory.late.load(Ordering::SeqCst) != SETTLED
     }
 
     fn renew(&self, queue_at: u64, queue_pages: u64) -> Option<bool> {

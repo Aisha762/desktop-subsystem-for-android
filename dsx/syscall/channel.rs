@@ -730,7 +730,7 @@ pub enum Stayed {
 }
 
 #[cfg(target_os = "linux")]
-pub use host::Channels;
+pub use host::{Channels, Order};
 
 /// One end of a channel. The same type serves both ends: the guest thread's side uses
 /// [`Channel::request`], the kernel's side [`Channel::next`] and [`Channel::reply`].
@@ -1391,10 +1391,33 @@ impl Channel {
     /// call and what follows it are short, so that the next one finds this side awake if it stays so.
     fn say(&self, reply: Reply) -> (bool, bool) {
         let asked = asked_of(self.slot().kind.load(Ordering::Relaxed), self.word(0));
+        self.lay(&reply);
+        let mut close = false;
+        let timed = self.pace.timed.load(Ordering::Relaxed);
+        if host::HANDS_OVER {
+            let worked = match timed {
+                true => self.pace.turns(Side::Kernel),
+                false => UNTIMED,
+            };
+            self.slot().worked.store(worked, Ordering::Relaxed);
+            let what = answer_of(self.slot().kind.load(Ordering::Relaxed), asked);
+            self.pace.answered.store(what, Ordering::Relaxed);
+            close = !(timed && long(worked)) && !self.pace.is_long(Side::Kernel, what);
+        }
+        let answered = (self.slot().state)
+            .compare_exchange(TAKEN, ANSWERED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        let asleep = answered && self.finds_asleep(Side::Caller).is_ok();
+        // A thread that meant to stay awake and sleeps by now waited for long.
+        (asleep, close && (timed || !asleep))
+    }
+
+    /// Writes the answer, which the thread does not see before it is told that it is there.
+    fn lay(&self, reply: &Reply) {
         // What it left was for this request alone.
         self.slot().frame_there.store(0, Ordering::Relaxed);
         self.slot().inputs_there.store(0, Ordering::Relaxed);
-        match &reply {
+        match reply {
             Reply::Return(result) => self.put(RETURN, &[*result]),
             Reply::Resume => self.put(RESUME, &[]),
             Reply::Apply => self.put(APPLY, &[]),
@@ -1471,24 +1494,6 @@ impl Channel {
         }
         #[cfg(feature = "counts")]
         self.slot().counts.answers();
-        let mut close = false;
-        let timed = self.pace.timed.load(Ordering::Relaxed);
-        if host::HANDS_OVER {
-            let worked = match timed {
-                true => self.pace.turns(Side::Kernel),
-                false => UNTIMED,
-            };
-            self.slot().worked.store(worked, Ordering::Relaxed);
-            let what = answer_of(self.slot().kind.load(Ordering::Relaxed), asked);
-            self.pace.answered.store(what, Ordering::Relaxed);
-            close = !(timed && long(worked)) && !self.pace.is_long(Side::Kernel, what);
-        }
-        let answered = (self.slot().state)
-            .compare_exchange(TAKEN, ANSWERED, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        let asleep = answered && self.finds_asleep(Side::Caller).is_ok();
-        // A thread that meant to stay awake and sleeps by now waited for long.
-        (asleep, close && (timed || !asleep))
     }
 
     /// [`Channel::reply`], after which the kernel's side does not wait for the thread's next
