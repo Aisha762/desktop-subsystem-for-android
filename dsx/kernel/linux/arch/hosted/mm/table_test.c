@@ -6,8 +6,15 @@
  * allocator of a program does with memory it does not need now. That table is freed at once, the
  * other stays and its pages hold what they did, and the pages of the first can be used again. The
  * freed table's memory goes to the host with the other small free blocks (small.c).
+ *
+ * nfr1_page_tables_of_files_alone_go_when_nobody_looks
+ *
+ * Two runs of 2 MiB have pages of a file, each mapped in two parts as libraries lie side by side. The
+ * program changed a page in the second. When nobody looks at the guest, the table of the first goes and
+ * the other stays with the change in it. All pages read what they did after that.
  */
 
+#include <linux/file.h>
 #include <linux/init.h>
 #include <linux/kthread.h>
 #include <linux/mm.h>
@@ -16,6 +23,7 @@
 #include <linux/pgtable.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
+#include <linux/shmem_fs.h>
 #include <linux/uaccess.h>
 
 #include <asm/report.h>
@@ -90,6 +98,80 @@ static const char *__init tables(struct mm_struct *mm)
 	return NULL;
 }
 
+/* What the file holds at byte `at`. */
+static unsigned long __init held(unsigned long at)
+{
+	return at + 1;
+}
+
+/* Whether each page of the two runs reads as the file, but for the one that was changed. */
+static bool __init reads(unsigned long changed)
+{
+	unsigned long at, word;
+
+	for (at = 0; at < 2 * PMD_SIZE; at += PAGE_SIZE)
+		if (get_user(word, (unsigned long __user *)(AT + at)) ||
+		    word != (at == changed ? ~0UL : held(at)))
+			return false;
+	return true;
+}
+
+static const char *__init of_files(struct mm_struct *mm, struct file *file)
+{
+	const unsigned long part = PMD_SIZE / 2, changed = PMD_SIZE + part;
+	struct page *second;
+	unsigned long at, before;
+	loff_t to;
+
+	for (at = 0; at < 2 * PMD_SIZE; at += PAGE_SIZE) {
+		unsigned long word = held(at);
+
+		to = at;
+		if (kernel_write(file, &word, sizeof(word), &to) != sizeof(word))
+			return "the file could not be written";
+	}
+	/* What may be done with them differs, so that they stay apart. */
+	for (at = 0; at < 2 * PMD_SIZE; at += part)
+		if (vm_mmap(file, AT + at, part,
+			    at % PMD_SIZE ? PROT_READ | PROT_WRITE : PROT_READ,
+			    MAP_PRIVATE | MAP_FIXED, at) != AT + at)
+			return "the file was not mapped";
+	if (put_user(~0UL, (unsigned long __user *)(AT + changed)) || !reads(changed))
+		return "the file does not read as it was written";
+	second = table_at(mm, AT + PMD_SIZE);
+	before = mm_pgtables_bytes(mm);
+	if (!table_at(mm, AT) || !second)
+		return "the file's pages are in no tables";
+	if (hosted_tables_of(mm) != 1)
+		return "not one table of files alone went";
+	if (table_at(mm, AT) || mm_pgtables_bytes(mm) != before - PAGE_SIZE)
+		return "the table of files alone is there still";
+	if (table_at(mm, AT + PMD_SIZE) != second)
+		return "the table with a change of the program's went";
+	if (!reads(changed))
+		return "a page reads otherwise after its table went";
+	return NULL;
+}
+
+/* In an address space of its own. */
+static const char *__init tables_of_files(void)
+{
+	struct file *file = shmem_kernel_file_setup("hosted_table", 2 * PMD_SIZE, 0);
+	struct mm_struct *mm = mm_alloc();
+	const char *wrong = "no address space or no file";
+
+	if (mm && !IS_ERR(file)) {
+		kthread_use_mm(mm);
+		wrong = of_files(mm, file);
+		kthread_unuse_mm(mm);
+	}
+	if (mm)
+		mmput(mm);
+	if (!IS_ERR(file))
+		fput(file);
+	return wrong;
+}
+
 static int __init table_test(void)
 {
 	struct mm_struct *mm = mm_alloc();
@@ -101,8 +183,10 @@ static int __init table_test(void)
 		kthread_unuse_mm(mm);
 		mmput(mm);
 	}
+	if (!wrong)
+		wrong = tables_of_files();
 	pr_info("hosted_table: %s: %s\n", wrong ? "FAILED" : "PASSED",
-		wrong ?: "an empty page table went back while its process ran");
+		wrong ?: "an empty page table went back while its process ran, and one of files alone at rest");
 	return 0;
 }
 late_initcall_sync(table_test);
