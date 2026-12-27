@@ -132,6 +132,10 @@ with zipfile.ZipFile(image / "signed-target_files.zip") as z:
     if 'name="android.software.aiseal"' not in features:
         problems.append("the AiSeal feature is still declared, so its service looks for a protected VM "
                         "the guest does not have once a second and keeps the idle guest awake")
+    unused = z.read(make_image.UNUSED_APPS).decode() if make_image.UNUSED_APPS in names else ""
+    for receiver in ("OnDevicePersonalizationBroadcastReceiver", "FederatedComputeBroadcastReceiver"):
+        if f'<component class=".{receiver}" enabled="false" />' not in unused:
+            problems.append(f"{receiver} is still on, so Android starts an advertising app nobody uses at each boot")
     # The PC feature is read from the pc vendor SKU only, which the boot names when the user's
     # device identity says PC; anywhere else it would be declared whatever the user chose.
     pc_xml = "VENDOR/etc/permissions/sku_pc/dsa-pc-feature.xml"

@@ -2063,6 +2063,18 @@ jobs:
           name: core-kernel-image
           path: .scratch/kernel-core/out
 
+      # Memory that goes from under a partition has to be gone for a processor that is made later too. On these
+      # computers it was not always. What is found is said and fails nothing here.
+      - name: See whether a new processor reaches memory that went
+        timeout-minutes: 10
+        continue-on-error: true
+        working-directory: dsx
+        run: |
+          cargo build -q -p dsx-syscall --example stale
+          timeout 300 target/debug/examples/stale.exe 20 > "$RUNNER_TEMP/stale.txt" 2>&1 || echo "it ended with $?" >> "$RUNNER_TEMP/stale.txt"
+          cat "$RUNNER_TEMP/stale.txt"
+          { echo '```'; cat "$RUNNER_TEMP/stale.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       # The build of the whole run of the first program, which counts nothing: one that counts takes
       # other times, and may hide what goes wrong.
       - name: Begin the kernel's first program again and again

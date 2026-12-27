@@ -291,6 +291,31 @@ impl Compartment {
         })
     }
 
+    /// Which entries of the kernel's page tables are not as they were made, with where each is in the
+    /// compartment and what it says: the first few, and how many there are. Those that lead to the process's
+    /// memory change with that, and are left out.
+    fn tables_changed(&self) -> (usize, Vec<(u64, u64)>) {
+        let Some(kernel) = &self.kernel else {
+            return (0, Vec::new());
+        };
+        let made = kernel.inside.tables();
+        let shown = inside::x86_64::shown(made.len());
+        let shows = |at: usize| {
+            (shown.first..shown.first + shown.parts as usize * 8).contains(&at)
+                || (shown.last..shown.last + x86_64::PAGE as usize).contains(&at)
+        };
+        let tables = &self.host.ways().tables;
+        let now = tables.kernels().unwrap_or_default();
+        let changed: Vec<_> = (made.chunks_exact(8).zip(now.chunks_exact(8)).enumerate())
+            .filter(|&(word, (made, now))| made != now && !shows(word * 8))
+            .map(|(word, (_, now))| {
+                let now = u64::from_le_bytes(now.try_into().expect("eight bytes"));
+                (inside::TOP + word as u64 * 8, now)
+            })
+            .collect();
+        (changed.len(), changed.into_iter().take(8).collect())
+    }
+
     /// Attaches `len` bytes at `memory` as the kernel's own from byte `from` of its memory on, in
     /// whole pieces ([`inside::PIECE`]). They are the pages the kernel's process has, not a copy.
     /// What holds code or read-only data is given for reading alone.
@@ -561,6 +586,7 @@ impl Compartment {
             parked: Default::default(),
             taken_at: Default::default(),
             failed_by: Default::default(),
+            missed: Default::default(),
             #[cfg(feature = "counts")]
             repeats: Default::default(),
         };
@@ -629,6 +655,8 @@ pub struct Thread<'a> {
     taken_at: std::cell::Cell<(u64, u64)>,
     // The number of the last exception of the kernel's code.
     failed_by: std::cell::Cell<u8>,
+    // Where in the compartment it reached for what is not there, as it could go on no more.
+    missed: std::cell::Cell<u64>,
     // What the instruction of its last touch repeats: see [`Thread::left_to_repeat`].
     #[cfg(feature = "counts")]
     repeats: std::cell::Cell<Option<Repeats>>,
@@ -903,9 +931,12 @@ impl Thread<'_> {
         let slot = self.slot.map(|slot| unsafe { slot.read_volatile() });
         format!(
             "exception {}; rip, flags, rsp, cr3, gs, the other gs and tr: {registers:x?}; {slot:x?}; the \
-             pages of the way in are as they were made: {}",
+             pages of the way in are as they were made: {}; entries of the kernel's page tables that are not: \
+             {:x?}; the memory it missed last: {:#x}",
             self.failed_by.get(),
-            self.compartment.way_is_whole()
+            self.compartment.way_is_whole(),
+            self.compartment.tables_changed(),
+            self.missed.get(),
         )
     }
 
@@ -1261,7 +1292,11 @@ impl Thread<'_> {
             }
             Left::Stopped { .. } => Ok(Exit::Stopped),
             // The tables themselves are not there.
-            Left::Memory { reason, .. } | Left::Broken { reason } => Ok(Exit::Broken { reason }),
+            Left::Memory { at, reason } => {
+                self.missed.set(at);
+                Ok(Exit::Broken { reason })
+            }
+            Left::Broken { reason } => Ok(Exit::Broken { reason }),
         }
     }
 
