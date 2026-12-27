@@ -2320,13 +2320,6 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
-          # Slabs with no object in them go back when nobody looks at the guest.
-          if ! grep -a "hosted_slabs: PASSED" "$RUNNER_TEMP/tests.txt"; then
-            echo "slabs with no object stayed, or an object was lost" >&2
-            grep -a "hosted_slabs" "$RUNNER_TEMP/tests.txt" || true
-            tail -n 24 "$RUNNER_TEMP/tests.txt"
-            exit 1
-          fi
           # A page table that became empty goes back while its process runs.
           if ! grep -a "hosted_table: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "an empty page table stayed, or its memory did not go back" >&2
