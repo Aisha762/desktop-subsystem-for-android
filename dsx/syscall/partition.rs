@@ -991,6 +991,7 @@ impl<H: Hypervisor> Compartment<H> {
             #[cfg(feature = "counts")]
             left_for_host: std::cell::Cell::default(),
             clock_asked: std::cell::Cell::default(),
+            forgets: std::cell::Cell::default(),
         })
     }
 
@@ -1081,6 +1082,8 @@ pub struct Thread<'a, H: Hypervisor> {
     left_for_host: std::cell::Cell<u64>,
     /// What [`Thread::clock_asked`] says.
     clock_asked: std::cell::Cell<[u64; 3]>,
+    /// What [`Thread::forgets_itself`] said, until its code ran or was given registers.
+    forgets: std::cell::Cell<bool>,
 }
 
 impl<H: Hypervisor> Thread<'_, H> {
@@ -1150,7 +1153,11 @@ impl<H: Hypervisor> Thread<'_, H> {
             || processor.forgot.load(Ordering::Relaxed) != told
         {
             let hypervisor = &held.partition().hypervisor;
-            while let Some(at) = hypervisor.forget(held.index)? {
+            // Code that is to do it itself first needs nobody to have the processor do it.
+            while let Some(at) = match self.forgets.get() {
+                true => None,
+                false => hypervisor.forget(held.index)?,
+            } {
                 // The fixed pages are attached for as long as the compartment exists.
                 if self.compartment.attach_late(held.partition(), at)? != Some(true) {
                     return Err(Error {
@@ -1280,6 +1287,8 @@ impl<H: Hypervisor> Thread<'_, H> {
             }
             let wanted = processors.wanted();
             let ran = hypervisor.run(held.index)?;
+            // It may be past that now.
+            self.forgets.set(false);
             // One that was canceled may have run nothing.
             if !matches!(ran, Ran::Canceled { .. }) {
                 processors.passed(wanted);
@@ -1317,12 +1326,21 @@ impl<H: Hypervisor> Thread<'_, H> {
         Ok(left)
     }
 
+    /// The first thing that the thread's code does as it goes on, before it touches anything that the
+    /// process's page tables lead to, is to have its processor forget where they led. So nobody has to see to
+    /// that before ([`Hypervisor::forget`]), as long as its registers stay as they are.
+    #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+    pub fn forgets_itself(&self) {
+        self.forgets.set(true);
+    }
+
     pub fn get(&self, registers: &[H::Reg]) -> Result<Vec<u64>, Error> {
         let held = self.sit()?;
         held.partition().hypervisor.get(held.index, registers)
     }
 
     pub fn set(&self, registers: &[(H::Reg, H::Value)]) -> Result<(), Error> {
+        self.forgets.set(false);
         let held = self.sit()?;
         held.partition().hypervisor.set(held.index, registers)
     }
