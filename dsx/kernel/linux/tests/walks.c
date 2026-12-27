@@ -22,6 +22,8 @@ typedef unsigned long word;
 #define MAP_ALL 1		/* MAP_SHARED */
 #define MAP_OWN 0x22		/* MAP_PRIVATE | MAP_ANONYMOUS */
 #define MAP_THERE 0x32		/* the same and MAP_FIXED */
+/* Where a program and the one it goes on with have their memory alike. */
+#define ALIKE 0x100000000000UL
 #define MAP_BOTH 0x21		/* MAP_SHARED | MAP_ANONYMOUS */
 #define NOT_NEEDED 4		/* MADV_DONTNEED */
 #define EFAULT 14
@@ -40,7 +42,7 @@ typedef unsigned long word;
 
 enum { READ = 0, WRITE = 1, CLOSE = 3, MMAP = 9, MPROTECT = 10, MUNMAP = 11, PREAD = 17, PWRITE = 18, SCHED_YIELD = 24,
        MINCORE = 27, MADVISE = 28, CLONE = 56, WAIT = 61, FTRUNCATE = 77, MOUNT = 165, REBOOT = 169,
-       CLOCK_GETTIME = 228, EXIT_ALL = 231, OPENAT = 257, MEMFD = 319, IOCTL = 16, USERFAULTFD = 323, EXIT = 60 };
+       CLOCK_GETTIME = 228, EXIT_ALL = 231, OPENAT = 257, MEMFD = 319, IOCTL = 16, USERFAULTFD = 323, EXIT = 60, EXECVE = 59 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -81,7 +83,7 @@ __asm__(
 
 enum { MOUNT = 40, FTRUNCATE = 46, OPENAT = 56, CLOSE = 57, READ = 63, WRITE = 64, PREAD = 67, PWRITE = 68, EXIT_ALL = 94,
        CLOCK_GETTIME = 113, SCHED_YIELD = 124, REBOOT = 142, MUNMAP = 215, CLONE = 220, MMAP = 222,
-       MPROTECT = 226, MINCORE = 232, MADVISE = 233, WAIT = 260, MEMFD = 279, IOCTL = 29, USERFAULTFD = 282, EXIT = 93 };
+       MPROTECT = 226, MINCORE = 232, MADVISE = 233, WAIT = 260, MEMFD = 279, IOCTL = 29, USERFAULTFD = 282, EXIT = 93, EXECVE = 221 };
 
 static long call(long number, long a, long b, long c, long d, long e, long f)
 {
@@ -590,10 +592,12 @@ void thread_runs(struct worker *worker)
 		call(EXIT, 0, 0, 0, 0, 0, 0);
 }
 
-static void beside_other_threads(void)
+static struct worker workers[4];
+
+/* Starts them all, on the stacks it returns, each of `stack` pages. */
+static char *begin_threads(word stack)
 {
-	static struct worker workers[4];
-	word stack = 8, count = sizeof(workers) / sizeof(workers[0]), at;
+	word count = sizeof(workers) / sizeof(workers[0]), at;
 	char *stacks = map(count * stack);
 
 	for (at = 0; at < count; at++) {
@@ -603,6 +607,14 @@ static void beside_other_threads(void)
 		*top = (word)&workers[at];
 		must(thread(THREAD, top, &workers[at].number), "clone");
 	}
+	return stacks;
+}
+
+static void beside_other_threads(void)
+{
+	word stack = 8, count = sizeof(workers) / sizeof(workers[0]), at;
+	char *stacks = begin_threads(stack);
+
 	for (at = 0; at < count; at++) {
 		/* The kernel writes 0 there once the thread is over, and its stack with it. */
 		while (__atomic_load_n(&workers[at].number, __ATOMIC_ACQUIRE))
@@ -611,6 +623,53 @@ static void beside_other_threads(void)
 			fail("a thread ended early");
 	}
 	unmap(stacks, count * stack);
+}
+
+static char *map_alike(word pages)
+{
+	if (call(MMAP, ALIKE, (long)(pages * PAGE), READ_WRITE, MAP_THERE, -1, 0) != (long)ALIKE)
+		fail("mmap at a place of its own");
+	return (char *)ALIKE;
+}
+
+/*
+ * A process goes on with another program: this one again, which comes to next_program(). It has its memory where
+ * the one before had some that came one page at a time, some of it just before, and with `threads` while other
+ * threads had theirs come.
+ */
+static void goes_on_with_another(int threads)
+{
+	static char name[] = "/walks", second[] = "next";
+	char *with[3] = { name, second, 0 }, *none[1] = { 0 };
+	word round;
+
+	for (round = 0; round < 12; round++) {
+		int status = -1;
+		long made = must(call(CLONE, SIGCHLD, 0, 0, 0, 0, 0), "no child");
+
+		if (!made) {
+			char *pages = map_alike(600);
+
+			if (threads)
+				begin_threads(8);
+			writes_back(pages, 0, 500 + round);
+			must(call(EXECVE, (long)name, (long)with, (long)none, 0, 0, 0), "execve");
+		}
+		if (call(WAIT, made, (long)&status, 0, 0, 0, 0) != made || status)
+			fail("a program behind another in one process");
+	}
+}
+
+static void next_program(void)
+{
+	char *pages = map_alike(600);
+	word at;
+
+	/* From the first on, so that what was written last comes last, and other pages come before it. */
+	for (at = 0; at < 600; at++)
+		writes_back(pages, at, at + 1);
+	has(pages, 0, 600, 1, "a program's page holds something else");
+	end(0);
 }
 
 /* A child and its maker each write to pages that a walk brought, also to some that nobody used. */
@@ -985,10 +1044,14 @@ static void rests(void)
 	one_at_a_time();
 }
 
-void begin(void);
-void begin(void)
+void begin(const word *stack);
+void begin(const word *stack)
 {
 	word since = now();
+
+	/* How many words the program was started with, and then each. The kernel starts it with none like this. */
+	if (stack[0] == 2 && *(const char *)stack[2] == 'n')
+		next_program();
 
 	must(call(MOUNT, (long)"proc", (long)"/proc", (long)"proc", 0, 0, 0), "no /proc");
 	in_order();
@@ -1001,6 +1064,8 @@ void begin(void)
 	forks();
 	one_at_a_time();
 	beside_other_threads();
+	goes_on_with_another(0);
+	goes_on_with_another(1);
 	parts();
 	shared();
 	leaves_shared();

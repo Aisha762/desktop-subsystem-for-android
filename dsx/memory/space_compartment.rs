@@ -1072,6 +1072,15 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// As [`AddressSpace::clear`], for a process whose next program has another queue than `changes`. All that
+    /// had to be applied of it is. What is left says what the kernel's code attached itself, which goes with
+    /// all the rest.
+    #[cfg(windows)]
+    pub fn clear_with<T: Attach>(&mut self, to: &T, changes: &Changes) -> Result<(), T::Error> {
+        changes.apply(|taken| taken.for_each(|change| self.note_left(to, &change)));
+        self.clear(to)
+    }
+
     /// As [`AddressSpace::clear`], and lets go of every piece of the pool that this process was given:
     /// nothing of the kernel's memory is left here either, and the address space is as a new one. No
     /// queue is read in a piece any more. Until a piece is given again ([`Pool::give`]) nothing can be

@@ -2,7 +2,7 @@
 //! they move into the pool, and that the host has them back.
 #![cfg(windows)]
 
-use dsx_memory::{Access, AddressSpace, Attach, Change, Memory, Pool, Step, PAGE};
+use dsx_memory::{Access, AddressSpace, Attach, Change, Changes, Memory, Pool, Step, PAGE};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io::{Error, Result};
@@ -536,7 +536,7 @@ fn nfr4_a_copy_is_not_asked_for_again_as_it_is_mapped() {
 /// all the rest.
 #[test]
 fn nfr4_what_the_kernels_code_attached_last_is_not_there_for_the_next_program() {
-    let (_pool, mut space, code) = space();
+    let (pool, mut space, code) = space();
     space
         .apply(&code, [own(AT, 1, 1, Access::READ_WRITE)])
         .unwrap();
@@ -545,15 +545,16 @@ fn nfr4_what_the_kernels_code_attached_last_is_not_there_for_the_next_program() 
     code.0
         .borrow_mut()
         .insert(there, (place, Access::READ_WRITE));
-    let left = Change::Noted {
+    let queue = Changes::new(pool, 0, 1);
+    assert!(queue.push(Change::Noted {
         guest: there,
         pages: 1,
         at: 3 * PAGE,
         own: 3 * PAGE,
         access: Access::READ_WRITE,
-    };
-    space.note_left(&code, &left);
-    space.clear(&code).unwrap();
+    }));
+    assert!(queue.hold(), "nobody waits for it");
+    space.clear_with(&code, &queue).unwrap();
     assert!(code.0.borrow().is_empty(), "the next program has a page");
 }
 
