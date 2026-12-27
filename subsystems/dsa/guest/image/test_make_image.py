@@ -1523,6 +1523,31 @@ on early-init
                 self.assertIn(f'<unavailable-feature name="{feature}" />', xml)
             self.assertIn("vendor/etc/permissions/dsa-unavailable-features.xml 0 0 644 capabilities=0x0", fs_config)
 
+    def test_nfr1_androids_advertising_apps_do_not_start(self):
+        # Each boot started both, and each held about 10 MiB until the agent ended it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "target-files.zip"
+            with zipfile.ZipFile(source, "w") as archive:
+                archive.writestr("META/vendor_filesystem_config.txt", "vendor/etc/permissions 0 2000 755 capabilities=0x0\n")
+            modified = root / "modified.zip"
+            make_image.modify(source, modified)
+            with zipfile.ZipFile(modified) as archive:
+                config = ET.fromstring(archive.read("VENDOR/etc/permissions/dsa-unused-apps.xml"))
+                fs_config = archive.read("META/vendor_filesystem_config.txt").decode()
+        # SystemConfig reads this of any partition, and the package manager applies it to the class names of
+        # the app's manifest: the same in the module of Android 16 and of 17.
+        off = {(app.get("package"), part.get("class")) for app in config.findall("component-override")
+               for part in app.findall("component") if part.get("enabled") == "false"}
+        self.assertEqual(off, {
+            ("com.android.ondevicepersonalization.services", ".OnDevicePersonalizationBroadcastReceiver"),
+            ("com.android.ondevicepersonalization.services", ".OnDevicePersonalizationManagingServiceImpl"),
+            ("com.android.ondevicepersonalization.services", ".OnDevicePersonalizationDebugServiceImpl"),
+            ("com.android.federatedcompute.services", ".FederatedComputeBroadcastReceiver"),
+            ("com.android.federatedcompute.services", ".FederatedComputeManagingServiceImpl"),
+        })
+        self.assertIn("vendor/etc/permissions/dsa-unused-apps.xml 0 0 644 capabilities=0x0", fs_config)
+
     def test_fr17_the_pc_feature_is_in_the_pc_vendor_sku_only(self):
         # SystemConfig reads vendor/etc/permissions/sku_pc only when the boot sets
         # ro.boot.product.vendor.sku=pc, so the feature follows the user's device identity
@@ -4720,6 +4745,33 @@ class SettingsWithoutBluetoothTests(unittest.TestCase):
             ).stdout
         self.assertNotIn("crash Settings", output)
         self.assertNotIn(MEDIA_OUTPUT, output)
+
+    def test_nfr1_check_image_rejects_an_image_that_starts_androids_advertising_apps(self):
+        check_script = Path(__file__).with_name("check-image.py")
+        config = (Path(__file__).parent / "unused-apps.xml").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "image"
+            img_dir.mkdir()
+            keys_dir = root / "keys"
+            keys_dir.mkdir()
+            (img_dir / "image.json").write_text(json.dumps({"files": {}, "kernel_cmdline": ""}))
+            (img_dir / "initrd.img").write_bytes(gzip.compress(b""))
+            outputs = []
+            for text in [None, config]:
+                with zipfile.ZipFile(img_dir / "signed-target_files.zip", "w") as archive:
+                    archive.writestr("SYSTEM/build.prop", "ro.debuggable=0\n")
+                    archive.writestr("META/apkcerts.txt", "")
+                    if text:
+                        archive.writestr(make_image.UNUSED_APPS, text)
+                outputs.append(subprocess.run(
+                    [sys.executable, str(check_script), str(img_dir), str(keys_dir)],
+                    capture_output=True,
+                    text=True,
+                ).stdout)
+        for receiver in ["OnDevicePersonalizationBroadcastReceiver", "FederatedComputeBroadcastReceiver"]:
+            self.assertIn(f"{receiver} is still on", outputs[0])
+            self.assertNotIn(f"{receiver} is still on", outputs[1])
 
     def test_fr26_check_image_rejects_an_image_without_the_bluetooth_hal(self):
         check_script = Path(__file__).with_name("check-image.py")

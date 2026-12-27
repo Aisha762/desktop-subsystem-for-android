@@ -6346,6 +6346,9 @@ SHELL_SOCKET = "/dev/socket/dsa_shell"
 SHELL_SOCKET_CONTEXT = (rf"{SHELL_SOCKET} ", f"{SHELL_SOCKET} u:object_r:dsa_shell_socket:s0")
 # Features the guest lacks; SystemConfig drops them wherever else they are declared.
 UNAVAILABLE_FEATURES = "VENDOR/etc/permissions/dsa-unavailable-features.xml"
+# Parts of Android's own apps that nothing in the guest has a use for, turned off as the package
+# manager reads the apps (unused-apps.xml), so nothing starts them.
+UNUSED_APPS = "VENDOR/etc/permissions/dsa-unused-apps.xml"
 # The PC feature (android.hardware.type.pc), declared only when the user's device identity says
 # the device is a PC. SystemConfig reads vendor/etc/permissions/sku_<sku> when the boot sets
 # ro.boot.product.vendor.sku, and the host's boot properties set it to `pc` for a PC, so the
@@ -7711,6 +7714,8 @@ def update_vendor_filesystem_config(fs_config_text, channeld=False, hwcomposer=F
          "vendor/etc/selinux/vendor_service_contexts 0 0 644 capabilities=0x0"),
         ("vendor/etc/permissions/dsa-unavailable-features.xml",
          "vendor/etc/permissions/dsa-unavailable-features.xml 0 0 644 capabilities=0x0"),
+        ("vendor/etc/permissions/dsa-unused-apps.xml",
+         "vendor/etc/permissions/dsa-unused-apps.xml 0 0 644 capabilities=0x0"),
         ("vendor/etc/dsa/cellular-features.xml",
          "vendor/etc/dsa/cellular-features.xml 0 0 644 capabilities=0x0"),
         ("vendor/etc/permissions/sku_pc",
@@ -8955,6 +8960,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
         if VENDOR_PROPERTY_CONTEXTS not in names:
             zout.writestr(VENDOR_PROPERTY_CONTEXTS, update_vendor_property_contexts(""))
         zout.writestr(UNAVAILABLE_FEATURES, unavailable_features(has_bluetooth, fingerprint=has_power))
+        zout.writestr(UNUSED_APPS, (HERE / "unused-apps.xml").read_bytes())
         zout.writestr(CELLULAR_FEATURES_FILE, cellular_features(has_bluetooth, fingerprint=has_power))
         zout.writestr(CELLULAR_RC, (HERE / "dsa-cellular.rc").read_bytes())
         for name, text in cellular_prop_files().items():
