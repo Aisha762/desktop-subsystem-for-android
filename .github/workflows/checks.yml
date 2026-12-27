@@ -71,10 +71,15 @@ on:
         required: false
         default: ""
       core_kernel_each:
-        description: "Core kernel test: also run the first program many times on Linux, x64 and ARM64, with each of these commits, a JSON list (empty: none)"
+        description: "Core kernel test: also run a step of it many times on Linux, x64 and ARM64, with each of these commits, a JSON list (empty: none)"
         type: string
         required: false
         default: ""
+      core_kernel_each_step:
+        description: "Core kernel test: what those run: first, full (on a full volume of the host) or counts (threads that write while their process is copied)"
+        type: string
+        required: false
+        default: "first"
       core_kernel_spawn:
         description: "Core kernel test: only start thousands of children on Windows, for what goes wrong once in many"
         type: boolean
@@ -175,6 +180,7 @@ jobs:
     with:
       against: ${{ inputs.core_kernel_against }}
       each: ${{ inputs.core_kernel_each }}
+      each_step: ${{ inputs.core_kernel_each_step }}
       spawns_only: ${{ inputs.core_kernel_spawn }}
 
   wasm:
