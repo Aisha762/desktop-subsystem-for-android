@@ -31,6 +31,9 @@
  * has them as well, in the file that the disk is. The pages of files stay, and with them the inodes
  * that have some, and no pass comes later. A file that is looked at again is read from its folder
  * again.
+ *
+ * Page tables that say only where pages of files are go too (tables.c): with the names, and of a guest
+ * that lets go of files with the last pass, as each command of a script would have to make them again.
  */
 
 #include <linux/blkdev.h>
@@ -352,20 +355,29 @@ static void drop_last(struct work_struct *work)
 {
 	mutex_lock(&passing);
 	/* The host's word came as this one was due, which moved it on: what was just used stays. */
-	if (!delayed_work_pending(&last))
+	if (!delayed_work_pending(&last)) {
 		drop(true);
+		/* After it: a page that a program maps is in use, and stays. */
+		hosted_tables_let_go();
+		hosted_small_let_go();
+	}
 	mutex_unlock(&passing);
 }
 
 static void drop_now(struct work_struct *work)
 {
 	mutex_lock(&passing);
-	if (!READ_ONCE(files))
+	if (!READ_ONCE(files)) {
+		hosted_tables_let_go();
 		drop_only_names();
-	else if (drop(false))
+	} else if (drop(false)) {
 		mod_delayed_work(system_unbound_wq, &last, LATER);
-	else
+	} else {
+		/* No other pass comes. */
 		cancel_delayed_work(&last);
+		hosted_tables_let_go();
+		hosted_small_let_go();
+	}
 	mutex_unlock(&passing);
 }
 
