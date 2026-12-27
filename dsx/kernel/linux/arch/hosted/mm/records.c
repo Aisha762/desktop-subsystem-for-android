@@ -86,6 +86,7 @@
 #include <linux/page-flags.h>
 #include <linux/page-isolation.h>
 #include <linux/pageblock-flags.h>
+#include <linux/printk.h>
 #include <linux/spinlock.h>
 #include <linux/vmstat.h>
 
@@ -135,11 +136,32 @@ static bool records_are_read(void)
 }
 
 /*
+ * For a kernel that is made to be tested: says how often a record that is about to be made anew has what the
+ * kernel never left there, that its page is the first of a free block or is used. The host had an older copy of
+ * it then. The zone's lock may be held.
+ */
+static noinline void look_at_old(const struct page *page)
+{
+	static atomic_t found = ATOMIC_INIT(0);
+	unsigned int times;
+
+	if (!PageBuddy(page) && !page_ref_count(page))
+		return;
+	times = atomic_inc_return(&found);
+	if (is_power_of_2(times))
+		printk_deferred(KERN_WARNING "hosted_records: %u records read as they were long before: that of page %#lx has type %#x, order %lu, %d users, flags %#lx, and is between %px and %px\n",
+				times, page_to_pfn(page), page->page_type, page_private(page),
+				page_ref_count(page), page->flags.f, page->lru.prev, page->lru.next);
+}
+
+/*
  * Has the record of `page` say what a page's does that nobody uses: it is on no list, is not the first of a
  * free block and has no user. The zone and the node of all memory are 0. Nothing of it was known before.
  */
 static __always_inline void made_anew(struct page *page)
 {
+	if (IS_ENABLED(CONFIG_DEBUG_LIST))
+		look_at_old(page);
 	memset(page, 0, sizeof(*page));
 	atomic_set(&page->_mapcount, -1);
 }
