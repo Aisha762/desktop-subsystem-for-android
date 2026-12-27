@@ -36,7 +36,8 @@ unsigned long hosted_user_new_page(unsigned long address, unsigned long count)
 		return 0;
 	/* Mostly all are there, and nobody waits for a lock. No table goes while the interrupts are off. */
 	local_irq_save(flags);
-	at = hosted_page_first_none(mm, at, end);
+	while (at < end && !hosted_page_none_now(mm, at))
+		at += PAGE_SIZE;
 	local_irq_restore(flags);
 	if (at >= end)
 		return 0;
