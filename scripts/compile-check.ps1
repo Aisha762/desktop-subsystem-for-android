@@ -15,7 +15,8 @@
 # compiles every file of the architecture and the kernel's files that use its headers most. The
 # path is the worktree, the current one when it is left out. The kernel is built for the host's
 # own processor or for a browser, so each file is compiled for x86_64, for arm64 and for wasm, those
-# of one alone (named *_x86_64, *_arm64 or *_wasm) for that one; -Arch picks one of the three.
+# of one alone (named *_x86_64, *_arm64 or *_wasm) for that one. `tests` is the core's own test kernel,
+# x86_64 with fewer options, where the kernel's structures have other sizes. -Arch picks one of the four.
 #
 #   pwsh scripts/compile-check.ps1 kernel-c
 #   pwsh scripts/compile-check.ps1 kernel-c .claude/worktrees/k1 -All
@@ -28,7 +29,7 @@ param(
     [string]$Path,
     [string[]]$Extra = @(),
     [switch]$All,
-    [ValidateSet('all', 'x86_64', 'arm64', 'wasm')]
+    [ValidateSet('all', 'x86_64', 'tests', 'arm64', 'wasm')]
     [string]$Arch = 'all'
 )
 $ErrorActionPreference = 'Stop'
