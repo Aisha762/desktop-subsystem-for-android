@@ -842,7 +842,7 @@ static bool of_all;
 
 static unsigned long rests(struct mm_struct *mm)
 {
-	if (!hosted_in_front(READ_ONCE(mm->context.state)))
+	if (READ_ONCE(mm->context.state) != HOSTED_STATE_FRONT)
 		let_go(mm);
 	return 0;
 }
