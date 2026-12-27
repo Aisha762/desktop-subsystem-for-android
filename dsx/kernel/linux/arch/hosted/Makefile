@@ -267,6 +267,10 @@ LDFLAGS_vmlinux += --wrap=alloc_large_system_hash
 LDFLAGS_vmlinux += --wrap=memblock_free_all --wrap=memblock_free_pages \
 		   --wrap=reserve_bootmem_region --wrap=__set_page_guard --wrap=page_init_poison \
 		   --wrap=pfn_to_online_page --wrap=__mod_zone_page_state
+ifdef CONFIG_HOSTED_TEST_PAGES_USED
+# A kernel that is made to be tested says all it knows of the pages where a list of them is wrong (mm/used.c).
+LDFLAGS_vmlinux += --wrap=__list_add_valid_or_report --wrap=__list_del_entry_valid_or_report
+endif
 ifdef CONFIG_MEMORY_ISOLATION
 LDFLAGS_vmlinux += --wrap=start_isolate_page_range
 endif

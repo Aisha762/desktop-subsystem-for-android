@@ -194,10 +194,12 @@ config HOSTED_TEST_LOCK_WAIT
 
 config HOSTED_TEST_PAGES_USED
 	bool "End the kernel where a page that is used is taken for a free one"
+	depends on DEBUG_LIST
 	help
 	  Keeps which pages are allocated beside the allocator's own records, and panics where one of them
-	  is allocated once more, or its memory is about to go to the host. For a kernel that is made to be
-	  tested: it takes 4 bytes for each page that was ever used, and time for each that is allocated.
+	  is allocated once more, or its memory is about to go to the host. Where a list of pages is wrong,
+	  it says who allocated or freed the pages there last. For a kernel that is made to be tested: it
+	  takes 32 bytes for each page that was ever used, and time for each that is allocated.
 
 config HOSTED_TEST_ONE_PROCESSOR
 	bool "End the kernel where two run as one processor"
