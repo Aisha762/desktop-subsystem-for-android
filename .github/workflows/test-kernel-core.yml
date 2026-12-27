@@ -2689,6 +2689,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # What nobody took of a process's piece of new pages goes back, with the room for it.
+          if ! grep -a "hosted_room: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "what is left of a piece of new pages did not go back" >&2
+            grep -a "hosted_room" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # New pages that processes share come many at a time, and hold nothing that was there before.
           if ! grep -a "hosted_shares: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "new pages to share are not zeros, or take memory before they are touched" >&2
