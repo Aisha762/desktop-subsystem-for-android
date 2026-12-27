@@ -73,6 +73,8 @@ pub(crate) use host::service_at;
 mod host;
 #[cfg(all(windows, feature = "counts"))]
 pub(crate) use host::trial;
+#[cfg(all(windows, feature = "counts"))]
+pub use host::trial::pieces_are_told;
 #[cfg(target_os = "macos")]
 #[path = "pressure.macos.rs"]
 mod host;
