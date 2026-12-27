@@ -39,10 +39,20 @@ on:
         required: false
         default: ""
       each:
-        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
+        description: "Commits to run a step of the test with again and again on Linux, x64 and ARM64, as a JSON list of names (empty: none)"
         type: string
         required: false
         default: ""
+      each_step:
+        description: "What those run again and again: the first program (first), the same on a full volume of the host (full), or only threads that write while their process is copied (counts)"
+        type: string
+        required: false
+        default: "first"
+      each_plain:
+        description: "Run those with the programs as a package has them, which keep no notes of what was done to a page"
+        type: boolean
+        required: false
+        default: false
       spawns_only:
         description: "Only build the kernel for Windows on x64 and start thousands of children on it"
         type: boolean
@@ -62,10 +72,20 @@ on:
         required: false
         default: ""
       each:
-        description: "Commits to run the first program with again and again on Linux ARM64, as a JSON list of names (empty: none)"
+        description: "Commits to run a step of the test with again and again on Linux, x64 and ARM64, as a JSON list of names (empty: none)"
         type: string
         required: false
         default: ""
+      each_step:
+        description: "What those run again and again: the first program (first), the same on a full volume of the host (full), or only threads that write while their process is copied (counts)"
+        type: string
+        required: false
+        default: "first"
+      each_plain:
+        description: "Run those with the programs as a package has them, which keep no notes of what was done to a page"
+        type: boolean
+        required: false
+        default: false
       spawns_only:
         description: "Only build the kernel for Windows on x64 and start thousands of children on it"
         type: boolean
@@ -664,7 +684,7 @@ jobs:
   # tests, on a runner of its own, and its first program runs many times. All of them run to the end, and
   # how often each kind of failure came is in the job's summary.
   each:
-    name: Run the first program many times (linux, ${{ matrix.arch }}, ${{ matrix.commit }})
+    name: Run ${{ inputs.each_step }} many times (linux, ${{ matrix.arch }}, ${{ matrix.commit }})
     if: inputs.each != ''
     strategy:
       fail-fast: false
@@ -674,6 +694,8 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 75
     env:
+      STEP: ${{ inputs.each_step }}
+      PLAIN: ${{ inputs.each_plain }}
       DSX_KERNEL_ARCH: ${{ matrix.arch }}
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-${{ matrix.arch }}
       DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
@@ -697,8 +719,12 @@ jobs:
         env:
           COMMIT: ${{ matrix.commit }}
         run: |
-          cp .github/scripts/kernel/many-times.sh "$RUNNER_TEMP/many-times.sh"
+          cp .github/scripts/kernel/many-times.sh dsx/kernel/linux/tests/traced.c "$RUNNER_TEMP/"
           git checkout -q --detach "$COMMIT"
+          # A commit from before the program could only count is asked with this one's program.
+          if [ "$STEP" = counts ]; then
+            cp "$RUNNER_TEMP/traced.c" dsx/kernel/linux/tests/traced.c
+          fi
           git log -1 --format='%h %s'
 
       - name: Install the build tools
@@ -741,22 +767,25 @@ jobs:
       - name: Build the programs
         working-directory: dsx
         run: |
-          # As they are built to be tested, so that a run that fails says what came before.
-          cargo build -q --release -p dsx-process --bin dsx-process-kernel --features settle-dump
-          cargo rustc -q --release -p dsx-process --bin dsx-process-host --features settle-dump -- -C target-feature=+crt-static
+          # As they are built to be tested, so that a run that fails says what came before. That takes time
+          # of its own, and what goes wrong may not without it.
+          notes=(--features settle-dump)
+          [ "$PLAIN" != true ] || notes=()
+          cargo build -q --release -p dsx-process --bin dsx-process-kernel "${notes[@]}"
+          cargo rustc -q --release -p dsx-process --bin dsx-process-host "${notes[@]}" -- -C target-feature=+crt-static
           cargo build -q -p dsx-process --example echo
 
-      - name: Run the first program many times
+      - name: Run the step many times
         working-directory: dsx
         env:
           COMMIT: ${{ matrix.commit }}
-        run: bash "$RUNNER_TEMP/many-times.sh" "$DSX_KERNEL_OUT" 25 "$RUNNER_TEMP/times"
+        run: bash "$RUNNER_TEMP/many-times.sh" "$DSX_KERNEL_OUT" 25 "$RUNNER_TEMP/times" "$STEP"
 
       - name: Upload what the failed runs said
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: core-kernel-each-${{ matrix.arch }}-${{ matrix.commit }}
+          name: core-kernel-each-${{ inputs.each_step }}-${{ matrix.arch }}-${{ matrix.commit }}
           path: ${{ runner.temp }}/times/*.txt
           if-no-files-found: ignore
           retention-days: 7
