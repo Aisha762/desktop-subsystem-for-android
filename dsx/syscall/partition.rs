@@ -987,11 +987,11 @@ impl<H: Hypervisor> Compartment<H> {
         Ok(Thread {
             compartment: self,
             seat: self.seats.seat()?,
+            forgets: std::cell::Cell::default(),
             affinity: PhantomData,
             #[cfg(feature = "counts")]
             left_for_host: std::cell::Cell::default(),
             clock_asked: std::cell::Cell::default(),
-            forgets: std::cell::Cell::default(),
         })
     }
 
@@ -1077,13 +1077,13 @@ pub struct Thread<'a, H: Hypervisor> {
     compartment: &'a Compartment<H>,
     /// Where the thread stands: on a processor, or beside them all with its registers kept.
     seat: Arc<Seat<H::Saved>>,
+    /// What [`Thread::forgets_itself`] said, until its code ran or was given registers.
+    forgets: std::cell::Cell<bool>,
     affinity: PhantomData<H::Affinity>,
     #[cfg(feature = "counts")]
     left_for_host: std::cell::Cell<u64>,
     /// What [`Thread::clock_asked`] says.
     clock_asked: std::cell::Cell<[u64; 3]>,
-    /// What [`Thread::forgets_itself`] said, until its code ran or was given registers.
-    forgets: std::cell::Cell<bool>,
 }
 
 impl<H: Hypervisor> Thread<'_, H> {
