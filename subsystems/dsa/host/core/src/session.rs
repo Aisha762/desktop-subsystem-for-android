@@ -2272,6 +2272,7 @@ impl Session {
             next_diagnosis: Instant::now(),
             retry_boot: false,
             start_again: false,
+            stop_asked: false,
             silent_retried: false,
             boots: false,
             links_in_android: false,
@@ -6438,6 +6439,8 @@ struct Worker {
     /// Set while a guest that is to start again at once is being stopped
     /// ([`GuestLauncher::starts_again`]).
     start_again: bool,
+    /// Whether the last stop was asked for, and is not the end of a guest that failed.
+    stop_asked: bool,
     /// Whether the start the user asked for has already had its one retry of a boot whose guest
     /// never ran.
     silent_retried: bool,
@@ -6540,6 +6543,16 @@ impl Worker {
                     match self.next_command(None) {
                         Ok(Command::Stop) => self.stop(StopReason::Requested),
                         Ok(Command::Start(_)) => {}
+                        // It ended after all: what the failed stop left to do is done now, and
+                        // whoever waits for the start or the stop hears how it came out.
+                        Ok(Command::GuestExited) => {
+                            if let Some(why) = self.launcher.exited() {
+                                match self.stop_asked {
+                                    true => self.stop(StopReason::Requested),
+                                    false => self.stop_guest_gone(Some(why), None),
+                                }
+                            }
+                        }
                         Ok(Command::Shutdown) | Err(_) => return,
                         Ok(command) => self.handle_not_running(command),
                     }
@@ -10149,6 +10162,7 @@ impl Worker {
     }
 
     fn stop(&mut self, reason: StopReason) {
+        self.stop_asked = reason == StopReason::Requested;
         self.stop_with(|_| reason);
     }
 
@@ -10178,6 +10192,7 @@ impl Worker {
     /// before its agent connected. The process that runs the guest can die under a guest at any
     /// point of its boot, and that says nothing about the image it was booting.
     fn stop_guest_gone(&mut self, exited: Option<String>, lost: Option<String>) {
+        self.stop_asked = false;
         let was_up = matches!(self.state(), SessionState::Active | SessionState::Frozen);
         self.start_again = exited.is_some() && self.launcher.starts_again(was_up);
         if exited.is_some()
@@ -10223,6 +10238,7 @@ impl Worker {
     }
 
     fn stop_failed_start(&mut self, reason: impl FnOnce(Option<String>) -> StopReason) {
+        self.stop_asked = false;
         self.stop_with(|launcher| reason(launcher.diagnostics()));
     }
 

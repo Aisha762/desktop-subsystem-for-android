@@ -967,6 +967,58 @@ fn fr2_a_stop_that_leaves_processes_running_is_not_reported_as_stopped() {
     assert_eq!(launcher.processes(), 0);
 }
 
+/// A stop that failed while the guest was on its way out is over once the guest is gone: whoever waits
+/// for the start hears that it failed, and not after all the time it may take.
+#[test]
+fn fr2_a_guest_that_ends_after_a_failed_stop_is_stopped() {
+    let refused = || Some("access is denied".to_string());
+    let until = |events: &Receiver<SessionEvent>, state, reason: Option<StopReason>| loop {
+        let event = next_states(events, 1).remove(0);
+        if event.state == state && (reason.is_none() || event.reason == reason) {
+            return event.reason;
+        }
+    };
+    let failed = || refused().map(StopReason::StopFailed);
+    let ends = |launcher: &FakeLauncher| {
+        let mut guest = launcher.0.lock().unwrap();
+        guest.fail_stop = None;
+        guest.processes = 0;
+        drop(guest);
+        launcher.power_off();
+    };
+    let launcher = FakeLauncher::default();
+    let (session, mut connector) = session_with(launcher.clone(), WAIT);
+    let events = session.events();
+    session.start();
+    let agent = connect_agent(&mut connector, &launcher);
+    assert!(session.wait_for(SessionState::Active, WAIT));
+
+    // Its connection is lost, and it cannot be ended just then.
+    launcher.0.lock().unwrap().fail_stop = refused();
+    drop(agent);
+    until(&events, SessionState::Stopping, failed());
+    ends(&launcher);
+    let reason = until(&events, SessionState::Stopped, None);
+    assert!(
+        matches!(&reason, Some(StopReason::GuestExited { why, .. }) if why == "Android shut down"),
+        "{reason:?}"
+    );
+
+    // A stop that the user asked for stays that.
+    let launcher = FakeLauncher::default();
+    let (session, mut connector) = session_with(launcher.clone(), WAIT);
+    let events = session.events();
+    session.start();
+    let _agent = connect_agent(&mut connector, &launcher);
+    assert!(session.wait_for(SessionState::Active, WAIT));
+    launcher.0.lock().unwrap().fail_stop = refused();
+    session.stop();
+    until(&events, SessionState::Stopping, failed());
+    ends(&launcher);
+    let reason = until(&events, SessionState::Stopped, None);
+    assert_eq!(reason, Some(StopReason::Requested));
+}
+
 #[test]
 fn fr2_a_guest_that_fails_to_start_is_reported_with_the_cause() {
     let launcher = FakeLauncher::default();
