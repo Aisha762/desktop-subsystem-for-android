@@ -225,7 +225,13 @@ pub(crate) fn given_back(address: u64, len: u64) {
     if !OLDER.load(Ordering::Acquire) {
         return;
     }
-    let mut kept = locked(&KEPT);
+    // The kernel may have a spinlock of its own, and a pass of `keep` takes tens of ms: what goes meanwhile stays as
+    // the host left it.
+    let mut kept = match KEPT.try_lock() {
+        Ok(kept) => kept,
+        Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     let Some(kept) = kept.as_mut() else { return };
     for page in (address..address + len).step_by(PAGE as usize) {
         let Some(copy) = kept.remove(&page) else {
