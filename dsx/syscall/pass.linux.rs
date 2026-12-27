@@ -109,6 +109,15 @@ fn trap(processor: Processor) -> &'static [Instruction] {
 /// How many instructions [`trap`] has at most.
 const TRAP_LEN: usize = 2;
 
+/// What the first filter ends with where a call does not pass, once for all of them: they go there. A call
+/// that passes is not kept waiting for an answer that nobody reads. Nothing where [`End::Trap`] is the whole
+/// answer.
+fn trap_worked_out(processor: Processor) -> impl Iterator<Item = Instruction> {
+    let work = answer(processor).split_last().map(|(_store, work)| work);
+    let give = work.map(|_| Instruction::statement(bpf::RET | bpf::A, 0));
+    work.into_iter().flatten().copied().chain(give)
+}
+
 /// What `seccomp_data` holds, by its place.
 const NR: u32 = 0;
 const ARCH: u32 = 4;
@@ -248,19 +257,25 @@ struct Label(usize);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
     Allow,
-    /// [`trap`] on this processor.
+    /// SIGSYS: at once, or by way of [`trap_worked_out`] where this processor has one.
     Trap(Processor),
 }
 
 impl End {
     fn instructions(self) -> &'static [Instruction] {
         const ALLOW: [Instruction; 1] = [Instruction::statement(bpf::RET | bpf::K, VERDICT_ALLOW)];
+        // How far it goes is known once the program is laid out.
+        const GOES: [Instruction; 1] = [Instruction::statement(GO, 0)];
         match self {
             End::Allow => &ALLOW,
-            End::Trap(processor) => trap(processor),
+            End::Trap(Processor::X86_64) => trap(Processor::X86_64),
+            End::Trap(Processor::Arm64) => &GOES,
         }
     }
 }
+
+/// Goes on so many instructions further down, however many.
+const GO: u16 = bpf::JMP | bpf::JA | bpf::K;
 
 enum Op {
     Plain(Instruction),
@@ -290,12 +305,6 @@ impl Writer {
 
     fn put(&mut self, instruction: Instruction) {
         self.ops.push(Op::Plain(instruction));
-    }
-
-    fn put_all(&mut self, instructions: &[Instruction]) {
-        for instruction in instructions {
-            self.put(*instruction);
-        }
     }
 
     fn load(&mut self, offset: u32) {
@@ -410,10 +419,20 @@ impl Writer {
         self.share_ends();
         let (places, len) = self.places();
         let mut program = Vec::with_capacity(len);
+        let mut traps = None;
         for op in self.ops {
             match op {
                 Op::Plain(instruction) => program.push(instruction),
-                Op::End(end) => program.extend_from_slice(end.instructions()),
+                Op::End(end) => {
+                    for instruction in end.instructions() {
+                        let mut instruction = *instruction;
+                        if let (GO, End::Trap(processor)) = (instruction.code, end) {
+                            instruction.k = (len - program.len() - 1) as u32;
+                            traps = Some(processor);
+                        }
+                        program.push(instruction);
+                    }
+                }
                 Op::Jump { code, k, yes, no } => {
                     let next = program.len() + 1;
                     let distance = |label: Label| {
@@ -427,6 +446,7 @@ impl Writer {
                 Op::Here(_) => {}
             }
         }
+        program.extend(traps.into_iter().flat_map(trap_worked_out));
         Ok(program)
     }
 }
@@ -568,7 +588,6 @@ fn part(list: &List, processor: Processor, named_from: u32, of: Part) -> Result<
     if kinds {
         check_arch(&mut writer, processor);
     }
-    writer.put_all(answer(processor));
     writer.load(NR);
     if kinds && processor == Processor::X86_64 {
         let x32 = writer.label();
@@ -1218,6 +1237,7 @@ mod tests {
                         other => panic!("no such sum here: {other:#x}"),
                     };
                 }
+                bpf::JMP if instruction.code == GO => at += instruction.k as usize,
                 bpf::JMP => {
                     let taken = match instruction.code & 0xf0 {
                         bpf::JEQ => a == instruction.k,
@@ -1397,6 +1417,7 @@ mod tests {
                     );
                     match one.code & 0x07 {
                         bpf::RET => {}
+                        bpf::JMP if one.code == GO => led_to[at + 1 + one.k as usize] = true,
                         bpf::JMP => {
                             for distance in [one.jt, one.jf] {
                                 led_to[at + 1 + usize::from(distance)] = true;
@@ -1411,6 +1432,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// On ARM64 a call that does not pass has an answer worked out for it. One that passes, which goes through
+    /// both parts of the filter three times on its way there and back, has none of that in its way.
+    #[test]
+    fn nfr1_a_call_that_passes_has_no_answer_worked_out() {
+        let arm = Processor::Arm64;
+        let end: Vec<Instruction> = trap_worked_out(arm).collect();
+        let Filters { maker, thread } = parts(arm);
+        for program in [first(arm), maker, thread] {
+            let (before, last) = program.split_at(program.len() - end.len());
+            assert!(last == end);
+            // Nothing before it works anything out, and it is only gone to for a call that does not pass.
+            assert!(before.iter().all(|one| one.code & 0x07 != bpf::MISC));
+            assert!(last.iter().all(|one| one.k != VERDICT_ALLOW));
+            for (at, one) in before.iter().enumerate() {
+                match one.code & 0x07 {
+                    bpf::JMP if one.code == GO => {
+                        assert_eq!(at + 1 + one.k as usize, before.len());
+                    }
+                    bpf::JMP => {
+                        let furthest = at + 1 + usize::from(one.jt.max(one.jf));
+                        assert!(furthest < before.len(), "instruction {at}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(trap_worked_out(Processor::X86_64).count(), 0);
     }
 
     /// Every guest thread takes its filter as it starts, and each instruction costs it: the host's
