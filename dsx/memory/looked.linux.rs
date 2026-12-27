@@ -556,8 +556,10 @@ impl Looked {
     }
 
     fn due(&mut self, at: u64, len: u64, what: Due) {
+        // A copy is of one page. Two of the same page whose places lie side by side are two.
+        let joins = !matches!(what, Due::As { .. });
         if let Some((from, before, last)) = self.due.last_mut() {
-            if *last == what && *from + *before == at {
+            if joins && *last == what && *from + *before == at {
                 *before += len;
                 return;
             }

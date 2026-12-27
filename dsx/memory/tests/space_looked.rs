@@ -1201,6 +1201,40 @@ fn nfr5_a_copy_comes_beside_a_page_that_came_back_to_its_place() {
     assert_eq!(g.read(g.space.room().shelf(2 * PAGE)), Some([7; 8]));
 }
 
+/// Two threads write to a page they share at the same time, and the kernel copies it for each. The copies' places
+/// lie side by side, and each has what the page held: also the one that is mapped, whichever that is.
+#[test]
+fn nfr5_two_copies_of_one_page_whose_places_lie_side_by_side_both_have_its_bytes() {
+    let lets = host_lets();
+    for looked in [false, true] {
+        for mapped in [20, 21] {
+            let mut g = guest(looked);
+            let (at, other) = (g.page(3), g.page(4));
+            g.asks(&[own(at, 1, 0, BOTH), own(other, 1, 5 * PAGE, BOTH)]);
+            assert!(g.write(at, [7; 8]) && g.write(other, [6; 8]));
+            let copy = |to: u64, from: u64| Change::Copy {
+                at: to * PAGE,
+                from,
+            };
+            let unmap = |guest| Change::Unmap { guest, pages: 1 };
+            // The places around are looked after from here on.
+            g.asks(&[
+                own(at, 1, 0, Access::READ),
+                own(other, 1, 5 * PAGE, Access::READ),
+                copy(30, 5 * PAGE),
+                unmap(other),
+                own(other, 1, 30 * PAGE, BOTH),
+            ]);
+            g.asks(&[copy(20, 0), copy(21, 0), unmap(at)]);
+            g.asks(&[own(at, 1, mapped * PAGE, BOTH)]);
+            assert_eq!(g.read(at), Some([7; 8]), "changed from outside: {lets:?}");
+            assert!(g.write(at, [8; 8]));
+            let left = g.space.room().shelf((41 - mapped) * PAGE);
+            assert_eq!(g.read(left), Some([7; 8]));
+        }
+    }
+}
+
 /// The kernel's process looks for a page on its place first, at any time: while the places are made ready
 /// for another page, it finds nothing there and leaves nothing, whether the program's code runs or not.
 #[test]
