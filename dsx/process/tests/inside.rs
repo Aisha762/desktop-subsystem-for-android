@@ -1408,10 +1408,18 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
             threads.push(known);
         }
     }
-    let takes = || {
-        while (lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)).is_err() {
-            std::hint::spin_loop();
+    // How many threads left the kernel's code, which none does before it is asked to: one that did so with the lock
+    // would have everybody wait without end.
+    let left = AtomicU64::new(0);
+    // Whether this process has the lock now.
+    let takes = || loop {
+        if (lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)).is_ok() {
+            return true;
         }
+        if left.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        std::hint::spin_loop();
     };
     // How many were counted by all and how many are there, for who has the lock. `mine` are this process's.
     let sums = |mine: u64| {
@@ -1422,14 +1430,16 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
         (counted + mine, there)
     };
     std::thread::scope(|scope| {
-        let guests = &guests;
+        let (guests, left) = (&guests, &left);
         let runs: Vec<_> = (threads.iter().enumerate())
             .map(|(index, &thread)| {
                 scope.spawn(move || {
                     let mut registers: Registers = [0; REGISTERS];
                     (registers[IP], registers[FLAGS]) = (CODE_AT, 0x202);
                     let nothing = AtomicU64::new(0);
-                    guests.run(index + 1, thread, &mut registers, true, &nothing)
+                    let why = guests.run(index + 1, thread, &mut registers, true, &nothing);
+                    left.fetch_add(1, Ordering::Release);
+                    why
                 })
             })
             .collect();
@@ -1449,7 +1459,9 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
                 // SAFETY: the page is there again, and nobody else has it.
                 unsafe { &*goes.add(word) }.store(u64::from(round), Ordering::Relaxed);
             }
-            takes();
+            if !takes() {
+                break;
+            }
             let place = &places_here[(u64::from(round) * STEP % PLACES) as usize];
             place.store(place.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
             mine += 1;
@@ -1467,7 +1479,7 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
             }
         }
         // Nobody is between a count and its total then.
-        takes();
+        let stayed = takes() && left.load(Ordering::Acquire) == 0;
         let (counted, there) = sums(mine);
         for processor in 1..=threads.len() {
             guests.interrupt(processor);
@@ -1475,6 +1487,10 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
         for run in runs {
             assert_eq!(run.join().unwrap(), Left::Inside);
         }
+        assert!(
+            stayed,
+            "a thread left the kernel's code after {mine} rounds, and nobody asked it to: {totals:?}"
+        );
         assert!(ran, "a thread did not run: {totals:?}");
         assert_eq!(
             lost, None,
