@@ -2722,6 +2722,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # A walk of a path that meets a folder of /data's as it goes is done again.
+          if ! grep -a "hosted_gone: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "a walk of a path did not go on where a folder went meanwhile" >&2
+            grep -a "hosted_gone" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # The processors of one group of the host share a cache, which worker threads are kept by.
           if ! grep -a "hosted_groups: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "the processors do not share caches as the host groups them" >&2
