@@ -2731,6 +2731,13 @@ jobs:
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
+          # A file that goes reads its entries as pages of a device only where they are.
+          if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "a file that went changed a page that it did not have" >&2
+            grep -a "hosted_marks" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
           # The processors of one group of the host share a cache, which worker threads are kept by.
           if ! grep -a "hosted_groups: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "the processors do not share caches as the host groups them" >&2
