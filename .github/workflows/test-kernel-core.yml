@@ -664,17 +664,18 @@ jobs:
   # tests, on a runner of its own, and its first program runs many times. All of them run to the end, and
   # how often each kind of failure came is in the job's summary.
   each:
-    name: Run the first program many times (linux, arm64, ${{ matrix.commit }})
+    name: Run the first program many times (linux, ${{ matrix.arch }}, ${{ matrix.commit }})
     if: inputs.each != ''
     strategy:
       fail-fast: false
       matrix:
         commit: ${{ fromJSON(inputs.each) }}
-    runs-on: ubuntu-24.04-arm
+        arch: [x86_64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 75
     env:
-      DSX_KERNEL_ARCH: arm64
-      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-arm64
+      DSX_KERNEL_ARCH: ${{ matrix.arch }}
+      DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out-${{ matrix.arch }}
       DSX_KERNEL_CONFIG: ${{ github.workspace }}/dsa/kernel/hosted.config
       DSX_KERNEL_TEST_INIT: "1"
       CCACHE_DIR: ${{ github.workspace }}/.scratch/kernel-core/ccache
@@ -725,9 +726,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .scratch/kernel-core/ccache
-          key: core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-each
+          key: core-kernel-ccache-build-${{ matrix.arch == 'arm64' && 'arm64-' || '' }}${{ hashFiles('dsx/kernel/linux/revision') }}-each
           restore-keys: |
-            core-kernel-ccache-build-arm64-${{ hashFiles('dsx/kernel/linux/revision') }}-
+            core-kernel-ccache-build-${{ matrix.arch == 'arm64' && 'arm64-' || '' }}${{ hashFiles('dsx/kernel/linux/revision') }}-
 
       - name: Build the kernel and what its first program uses
         run: |
@@ -755,7 +756,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: core-kernel-each-${{ matrix.commit }}
+          name: core-kernel-each-${{ matrix.arch }}-${{ matrix.commit }}
           path: ${{ runner.temp }}/times/*.txt
           if-no-files-found: ignore
           retention-days: 7
