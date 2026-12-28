@@ -4277,6 +4277,10 @@ pub fn notices_are_shown_in_the_users_session(make: MakeLocal<'_>) {
     let (listener, mut connector, user) = make();
     let androids = Arc::new(PlainGuests::default());
     let _service = RunningService::start(listener, androids.clone());
+    // The user's first client has their Android made, stopped as it is: a start that still waits
+    // for a part of its system has something to tell then too.
+    let state = connect(&mut *connector).status().unwrap().state;
+    assert_eq!(state, SessionState::Stopped);
     let android = androids.of(&user).expect("the caller's Android");
     let waits = |name: &str| About::Waits {
         name: name.into(),
