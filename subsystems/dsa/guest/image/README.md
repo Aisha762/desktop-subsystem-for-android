@@ -14,6 +14,7 @@ default is x86_64. The arm64 guest runs no 32-bit ARM code, because the target h
 | `pack-keys.sh`, `unpack-keys.sh` | Split the key set into repository secrets and put it back |
 | `make-image.py` | Changes, re-signs and lays out the image |
 | `check-image.py` | Checks a made image |
+| `pack-pieces.py` | Makes the file of bundles and the index that the system disk is to be published as when it comes in pieces. No release has them yet: the Image test makes them, has `dsa-release` make the disk from them again and compares the two |
 | `fstab.dsa` | What the mount table is made from: `make-image.py` makes `fstab.dsa_hosted` of it (the logical partitions with `dax=always` and without dm-verity, and `/data` as the kernel's `hosted_data`). The image does not carry this file |
 | `dsa-power-off.rc` | Has the kernel shut Android down, /data unmounted, when the host asks it to end |
 | `dsa-console.rc` | Quiets the kernel's console once boot completes, so it carries only the kernel's early boot and a panic |
