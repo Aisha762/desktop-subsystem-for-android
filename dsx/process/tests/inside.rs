@@ -1327,7 +1327,7 @@ fn x_fr33_what_is_counted_under_a_lock_in_the_records_is_counted_whoever_counts(
     const MOST_RUNNERS: u64 = 4;
     /// How long the rounds go on at most, how many are enough for all that is done in them, and how long somebody
     /// may have the lock.
-    const LONG: Duration = Duration::from_secs(30);
+    const LONG: Duration = Duration::from_secs(10);
     const ENOUGH: u32 = 64;
     const TOO_LONG: Duration = Duration::from_secs(60);
     let processors = std::thread::available_parallelism().map_or(1, |it| it.get() as u64);
