@@ -2827,9 +2827,9 @@ jobs:
             exit 1
           fi
           # A file that goes reads its entries as pages of a device only where they are.
-          if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
+          if ! grep -a "hosted_file_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a file that went changed a page that it did not have" >&2
-            grep -a "hosted_marks" "$RUNNER_TEMP/tests.txt" || true
+            grep -a "hosted_file_marks" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi
@@ -2904,7 +2904,7 @@ jobs:
             exit 1
           fi
           # A kernel made to be measured says of each request what it was made of.
-          if ! grep -a "hosted_spent: PASSED" "$RUNNER_TEMP/tests.txt"; then
+          if [ "$(grep -ac "hosted_spent: PASSED" "$RUNNER_TEMP/tests.txt" || true)" != 2 ]; then
             echo "the kernel did not count what a request was made of" >&2
             grep -a "hosted_spent" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
