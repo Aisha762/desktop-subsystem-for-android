@@ -18,6 +18,7 @@
 //! super's end ..  zeroes, then the backup GPT entries and header in the last 33 sectors
 //! ```
 
+use dsx_files::pieces::PIECE;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
@@ -369,6 +370,16 @@ fn kept(name: &str, keep: &[String]) -> bool {
 /// but those named in `keep` (without their slot suffix), which stay as they are with their
 /// verity data, so the guest can still verify them.
 pub fn plan(dev: &mut dyn ReadAt, keep: &[String]) -> Result<DiskPlan, String> {
+    plan_as(dev, keep, false)
+}
+
+/// As [`plan`], for a disk that comes in pieces: the long files of each file system begin with one
+/// ([`erofs_write::Layout::Pieces`]).
+pub fn plan_in_pieces(dev: &mut dyn ReadAt, keep: &[String]) -> Result<DiskPlan, String> {
+    plan_as(dev, keep, true)
+}
+
+fn plan_as(dev: &mut dyn ReadAt, keep: &[String], in_pieces: bool) -> Result<DiskPlan, String> {
     let mbr = read(dev, 0, SECTOR as usize)?;
     let gpt = read_gpt(dev)?;
     let super_offset = gpt.super_first * SECTOR;
@@ -391,6 +402,14 @@ pub fn plan(dev: &mut dyn ReadAt, keep: &[String]) -> Result<DiskPlan, String> {
     if u32_at(device, 12) != 0 {
         return Err("the super partition has an alignment offset".into());
     }
+    let layout = match in_pieces {
+        // Each partition begins at a multiple of its alignment from the super partition's start.
+        true if alignment % PIECE == 0 => erofs_write::Layout::Pieces {
+            within: super_offset % PIECE,
+        },
+        true => return Err("the partitions do not begin with a piece of the disk".into()),
+        false => erofs_write::Layout::Packed,
+    };
     let reserved_end = LP_RESERVED + 2 * LP_GEOMETRY_SIZE + 2 * meta.slots * meta.max_size;
     if reserved_end > first_logical {
         return Err("the super partition's metadata overlaps its partitions".into());
@@ -427,7 +446,9 @@ pub fn plan(dev: &mut dyn ReadAt, keep: &[String]) -> Result<DiskPlan, String> {
                 // An erofs file system this host cannot copy exactly stops the copy: a disk
                 // only partly mapped is no better than the image's own.
                 let mut reader = Reader::new(&mut view).map_err(|e| format!("{name}: {e}"))?;
-                copy = Some(erofs_write::plan(&mut reader).map_err(|e| format!("{name}: {e}"))?);
+                copy = Some(
+                    erofs_write::plan(&mut reader, layout).map_err(|e| format!("{name}: {e}"))?,
+                );
             }
         }
         let new_len = match &copy {

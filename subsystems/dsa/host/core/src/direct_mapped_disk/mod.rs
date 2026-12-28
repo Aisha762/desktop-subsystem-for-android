@@ -20,6 +20,7 @@
 //! image's one system disk ([`Store::keep_only`]): the compressed one goes, and the copy stays for
 //! as long as the image does.
 
+pub mod bundles;
 pub mod disk;
 pub use crate::{erofs_read, lz4};
 pub mod erofs_write;

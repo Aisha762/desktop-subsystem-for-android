@@ -552,7 +552,7 @@ fn nfr1_the_uncompressed_copy_of_every_layout_holds_the_same_files() {
     let mut dev = RawDisk::new(Cursor::new(&mut image)).unwrap();
     let (tree, _) = tree_of(&mut dev);
     let mut reader = Reader::new(&mut dev).unwrap();
-    let plan = erofs_write::plan(&mut reader).unwrap();
+    let plan = erofs_write::plan(&mut reader, erofs_write::Layout::Packed).unwrap();
     let mut copy = Vec::new();
     erofs_write::write(&mut reader, &plan, &mut copy, &|| false).unwrap();
     assert_eq!(copy.len() as u64, plan.bytes());
@@ -1283,7 +1283,7 @@ fn nfr4_the_copy_is_checked_in_pieces_and_every_byte_still_counts() {
 fn nfr4_the_stretches_of_a_copy_are_the_copy() {
     let mut dev = RawDisk::new(Cursor::new(source_erofs())).unwrap();
     let mut reader = Reader::new(&mut dev).unwrap();
-    let plan = erofs_write::plan(&mut reader).unwrap();
+    let plan = erofs_write::plan(&mut reader, erofs_write::Layout::Packed).unwrap();
     let mut whole = Vec::new();
     erofs_write::write(&mut reader, &plan, &mut whole, &|| false).unwrap();
     let stretches = plan.stretches(1);
@@ -1721,4 +1721,298 @@ fn fr14_a_first_image_without_room_says_how_much_is_missing() {
     assert!(!crate::start_failure::is_image_problem(&why), "{why}");
     images.stop();
     let _ = fs::remove_dir_all(&root);
+}
+
+/// An erofs whose root folder holds a file of each of `lengths`, uncompressed, with contents of its own.
+fn plain_erofs(lengths: &[usize]) -> Vec<u8> {
+    let names_of: Vec<String> = (0..lengths.len()).map(|i| format!("{i:04}")).collect();
+    let inodes = align(32 * (lengths.len() + 2), BLOCK as usize);
+    let entries: Vec<(&str, u64, u8)> = [(".", 1, 2), ("..", 1, 2)]
+        .into_iter()
+        .chain((names_of.iter().zip(2..)).map(|(name, nid)| (name.as_str(), nid, 1)))
+        .collect();
+    let folder = names(&entries);
+    assert!(folder.len() <= BLOCK as usize);
+    let mut image = vec![0u8; BLOCK as usize + inodes];
+    let add = |image: &mut Vec<u8>, slot: usize, mode: u16, data: &[u8]| {
+        let block = image.len() / BLOCK as usize;
+        image.extend_from_slice(data);
+        image.resize(align(image.len(), BLOCK as usize), 0);
+        let inode = compact_inode(0, mode, 1, data.len() as u32, block as u32, 0);
+        put(image, BLOCK as usize + slot * 32, &inode);
+    };
+    add(&mut image, 1, S_IFDIR | 0o755, &folder);
+    for (i, length) in lengths.iter().enumerate() {
+        // The same in every image for the same file, and unlike every other file's.
+        let data: Vec<u8> = (0..*length)
+            .map(|at| (at / 251 + at * (2 * i + 3) + i * i) as u8)
+            .collect();
+        add(&mut image, i + 2, 0o100_644, &data);
+    }
+    let mut sb = [0u8; 128];
+    put(&mut sb, 0, &erofs_read::MAGIC.to_le_bytes());
+    sb[12] = 12;
+    put(&mut sb, 14, &1u16.to_le_bytes());
+    put(&mut sb, 16, &(lengths.len() as u64 + 1).to_le_bytes());
+    put(
+        &mut sb,
+        36,
+        &((image.len() / BLOCK as usize) as u32).to_le_bytes(),
+    );
+    put(&mut sb, 40, &1u32.to_le_bytes());
+    put(&mut image, 1024, &sb);
+    image
+}
+
+/// The copy of `image` in `layout`, whose files are the same as the image's, and where each file's data
+/// begins with its length.
+fn laid_out(image: &[u8], layout: erofs_write::Layout) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut dev = RawDisk::new(Cursor::new(image.to_vec())).unwrap();
+    let (tree, _) = tree_of(&mut dev);
+    let mut reader = Reader::new(&mut dev).unwrap();
+    let plan = erofs_write::plan(&mut reader, layout).unwrap();
+    let mut copy = Vec::new();
+    erofs_write::write(&mut reader, &plan, &mut copy, &|| false).unwrap();
+    assert_eq!(copy.len() as u64, plan.bytes());
+    // Written in stretches, in any order, it is the same.
+    let mut apart = vec![0xffu8; copy.len()];
+    for stretch in plan.stretches(1).iter().rev() {
+        let mut bytes = Vec::new();
+        erofs_write::write_stretch(&mut reader, &plan, stretch, &mut bytes, &|| false).unwrap();
+        assert_eq!(bytes.len() as u64, stretch.len);
+        put(&mut apart, stretch.offset as usize, &bytes);
+    }
+    assert!(apart == copy);
+    let mut copied = RawDisk::new(Cursor::new(copy.clone())).unwrap();
+    let (copy_tree, _) = tree_of(&mut copied);
+    assert!(copy_tree == tree, "the copy holds the image's files");
+    let mut reader = Reader::new(&mut copied).unwrap();
+    let root = reader.inode(reader.sb.root_nid).unwrap();
+    let mut places = Vec::new();
+    for entry in reader.entries(&root).unwrap() {
+        let inode = reader.inode(entry.nid).unwrap();
+        if inode.kind() != S_IFDIR {
+            places.push((u64::from(inode.raw) * BLOCK, inode.size));
+        }
+    }
+    (copy, places)
+}
+
+const PIECE: u64 = dsx_files::pieces::PIECE;
+
+/// Long files among small ones, as a system's folders have them.
+fn lengths() -> Vec<usize> {
+    let mut lengths = Vec::new();
+    for i in 0..40 {
+        lengths.push(match i % 4 {
+            0 => 65_536 + i * 5_000,
+            1 => 9_000 + i * 100,
+            2 => 3_000,
+            _ => 30_000,
+        });
+    }
+    lengths
+}
+
+#[test]
+fn x_nfr11_each_long_file_begins_with_a_piece() {
+    let image = plain_erofs(&lengths());
+    for within in [0, 4096, PIECE - 4096] {
+        let layout = erofs_write::Layout::Pieces { within };
+        let (copy, places) = laid_out(&image, layout);
+        for (at, length) in &places {
+            assert!(*length < PIECE || (at + within) % PIECE == 0, "{at}");
+        }
+        // The small files fill most of what is free before the long ones.
+        let (packed, _) = laid_out(&image, erofs_write::Layout::Packed);
+        let more = copy.len() - packed.len();
+        let bare: u64 = places
+            .iter()
+            .filter(|(_, length)| *length >= PIECE)
+            .map(|(_, length)| length.next_multiple_of(PIECE) - length)
+            .sum();
+        assert!((more as u64) < bare / 2, "{more} of {bare} bytes stay free");
+    }
+}
+
+/// How many pieces of `new` are nowhere in `old`.
+fn pieces_not_in(new: &[u8], old: &[u8]) -> usize {
+    let there: std::collections::BTreeSet<&[u8]> = old.chunks(PIECE as usize).collect();
+    let each = new.chunks(PIECE as usize);
+    each.filter(|piece| !there.contains(piece)).count()
+}
+
+#[test]
+fn x_nfr11_a_file_that_grew_by_a_block_changes_only_the_pieces_near_it() {
+    let before = lengths();
+    let mut after = before.clone();
+    after[4] += 4096;
+    let changed = |layout| {
+        let (old, _) = laid_out(&plain_erofs(&before), layout);
+        let (new, _) = laid_out(&plain_erofs(&after), layout);
+        (pieces_not_in(&new, &old), new.len() / PIECE as usize)
+    };
+    let (moved, all) = changed(erofs_write::Layout::Packed);
+    assert!(
+        moved > all * 3 / 4,
+        "{moved} of {all}: everything after it moves"
+    );
+    let (moved, all) = changed(erofs_write::Layout::Pieces { within: 0 });
+    assert!(moved <= all / 2, "{moved} of {all}");
+}
+
+/// What pack-pieces.py makes of `disk`, with the pieces `first` before the others.
+fn packed(disk: &[u8], first: &[usize]) -> (Vec<u8>, Vec<u8>) {
+    const IN_EACH: usize = 4;
+    let pieces: Vec<&[u8]> = disk.chunks(PIECE as usize).collect();
+    let (mut published, mut order) = (vec![u32::MAX; pieces.len()], Vec::<usize>::new());
+    for at in first.iter().copied().chain(0..pieces.len()) {
+        if pieces[at].iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        let there = order.iter().position(|other| pieces[*other] == pieces[at]);
+        published[at] = there.unwrap_or(order.len()) as u32;
+        if there.is_none() {
+            order.push(at);
+        }
+    }
+    let level = ruzstd::encoding::CompressionLevel::Fastest;
+    let (mut bundles, mut ends) = (Vec::new(), Vec::new());
+    for group in order.chunks(IN_EACH) {
+        let data: Vec<u8> = group.iter().flat_map(|at| pieces[*at].to_vec()).collect();
+        let bundle = ruzstd::encoding::compress_to_vec(&data[..], level);
+        ends.push(bundle.len() as u32);
+        bundles.extend_from_slice(&bundle);
+    }
+    let mut index = b"dsabndl1".to_vec();
+    index.extend_from_slice(&(disk.len() as u64).to_le_bytes());
+    index.extend_from_slice(&(IN_EACH as u32).to_le_bytes());
+    index.extend_from_slice(&(order.len() as u32).to_le_bytes());
+    for number in published.iter().chain(&ends) {
+        index.extend_from_slice(&number.to_le_bytes());
+    }
+    let sums = dsx_files::pieces::Sums::of(&mut &disk[..]).unwrap();
+    index.extend_from_slice(sums.bytes());
+    (bundles, index)
+}
+
+fn index_of(bytes: &[u8]) -> io::Result<bundles::Index> {
+    bundles::Index::read(bytes, &Sha256::digest(bytes).into())
+}
+
+/// The disk that `index` makes of `bundles`.
+fn disk_from(dir: &Path, index: &bundles::Index, bundles: Vec<u8>) -> io::Result<Vec<u8>> {
+    let path = dir.join("made.img");
+    let _ = fs::remove_file(&path);
+    let mut how = fs::OpenOptions::new();
+    let file = how.read(true).write(true).create_new(true).open(&path)?;
+    let made = dsx_files::folder::Sparse::of(file, index.length())?;
+    index.write_disk(&bundles, &made)?;
+    drop(made);
+    fs::read(&path)
+}
+
+/// The disk of the image, in pieces.
+fn disk_in_pieces() -> Vec<u8> {
+    let mut dev = RawDisk::new(Cursor::new(system_disk())).unwrap();
+    let plan = disk::plan_in_pieces(&mut dev, &keep()).unwrap();
+    let mut disk = Vec::new();
+    for index in 0..plan.units().len() {
+        plan.write_unit(&mut dev, index, &mut disk, &|| false)
+            .unwrap();
+    }
+    assert_eq!(disk.len() as u64, plan.disk_bytes);
+    disk
+}
+
+#[test]
+fn x_nfr11_the_disk_is_the_same_whatever_order_its_pieces_are_published_in() {
+    let dir = scratch("bundles");
+    let disk = disk_in_pieces();
+    let count = disk.len() / PIECE as usize;
+    let mut files = Vec::new();
+    for first in [vec![], vec![count - 1, 16, 0], (0..count).rev().collect()] {
+        let (bundles, index) = packed(&disk, &first);
+        let read = index_of(&index).unwrap();
+        assert!(disk_from(&dir, &read, bundles.clone()).unwrap() == disk);
+        // What a start reads is at the beginning of the file.
+        if let Some(piece) = first.first() {
+            assert_eq!(read.bundle_of(*piece as u64), Some(0));
+        }
+        files.push(bundles);
+    }
+    assert!(files[0] != files[1], "the order of the file is another one");
+    // Zeros are not published, and the same piece only once.
+    let read = index_of(&packed(&disk, &[]).1).unwrap();
+    let zeros = (0..count as u64).filter(|piece| read.bundle_of(*piece).is_none());
+    assert!(zeros.count() > 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x_nfr11_a_broken_bundle_or_index_makes_no_disk() {
+    let dir = scratch("broken-bundles");
+    let disk = disk_in_pieces();
+    let (bundles, index) = packed(&disk, &[]);
+    let read = index_of(&index).unwrap();
+    let mut other = bundles.clone();
+    let at = other.len() / 2;
+    other[at] ^= 1;
+    assert!(disk_from(&dir, &read, other).is_err());
+    assert!(disk_from(&dir, &read, bundles[..bundles.len() - 1].to_vec()).is_err());
+    // An index is known by its hash.
+    let known = Sha256::digest(&index).into();
+    let mut other = index.clone();
+    other[30] ^= 1;
+    assert!(bundles::Index::read(&other, &known).is_err());
+    // One of another form is refused, whoever made it.
+    for change in [
+        |index: &mut Vec<u8>| index[0] ^= 1,
+        |index: &mut Vec<u8>| index[8] ^= 1,
+        |index: &mut Vec<u8>| index[16] = 0,
+        |index: &mut Vec<u8>| index[20] = 0,
+        |index: &mut Vec<u8>| index.truncate(100),
+        |index: &mut Vec<u8>| index.truncate(3),
+    ] {
+        let mut other = index.clone();
+        change(&mut other);
+        assert!(index_of(&other).is_err());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x_nfr11_an_update_needs_only_the_pieces_the_older_disk_has_nowhere() {
+    let disk = disk_in_pieces();
+    let of = |disk: &[u8]| index_of(&packed(disk, &[]).1).unwrap();
+    let older = of(&disk);
+    assert!(older.changed(&older).is_empty());
+    // A piece changed, and all of them at another place.
+    let mut newer = vec![0u8; PIECE as usize];
+    newer.extend_from_slice(&disk);
+    let changed = newer.len() - 1;
+    newer[changed] ^= 1;
+    let newer = of(&newer);
+    assert_eq!(newer.changed(&older), [newer.sums().count() - 1]);
+}
+
+/// Hosts of 1.x make the disk from `system.vhdx` and compare it with the hash in `image.json`.
+#[test]
+fn x_nfr11_the_disk_that_hosts_make_today_stays_as_it_is() {
+    let mut dev = RawDisk::new(Cursor::new(system_disk())).unwrap();
+    let described = describe(&mut dev, &keep()).unwrap();
+    assert_eq!((FORMAT, described.format), (1, 1));
+    let plan = disk::plan(&mut dev, &keep()).unwrap();
+    let mut disk = Vec::new();
+    for index in 0..plan.units().len() {
+        plan.write_unit(&mut dev, index, &mut disk, &|| false)
+            .unwrap();
+    }
+    assert_eq!(hex(&Sha256::digest(&disk)), described.sha256);
+    // Its files follow each other with nothing free between them.
+    let image = plain_erofs(&lengths());
+    let (_, places) = laid_out(&image, erofs_write::Layout::Packed);
+    for pair in places.windows(2) {
+        assert_eq!(pair[0].0 + pair[0].1.next_multiple_of(BLOCK), pair[1].0);
+    }
 }
