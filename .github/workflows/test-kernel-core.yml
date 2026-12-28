@@ -2202,6 +2202,7 @@ jobs:
           bash ../.github/scripts/kernel/first-run.sh ../.scratch/kernel-core/out "$RUNNER_TEMP/shared" "$RUNNER_TEMP/ended" "$RUNNER_TEMP/guest.txt" target/debug
           cat "$RUNNER_TEMP/guest.txt"
           bash ../.github/scripts/kernel/first-program.sh first "$RUNNER_TEMP/guest.txt" "$RUNNER_TEMP/shared"
+          bash ../.github/scripts/kernel/first-program.sh signals "$RUNNER_TEMP/guest.txt"
           # Reading the time through the vDSO takes less than a call for it, unless the host found
           # that this computer's counter cannot be told near enough in a compartment: the vDSO then
           # makes the call. A virtual machine can be like that; any other reason fails here.
