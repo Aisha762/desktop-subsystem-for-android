@@ -12574,7 +12574,7 @@ class HostCertificatesImageTests(KeyMintKeyImageTests):
             sections = make_image.rc_sections(script.read_text())
             waits += sum(c.startswith("wait_for_prop init.svc.dsa_") for _, commands in sections for c in commands)
             self.assertEqual(make_image.endless_waits(script.name, sections), [])
-        self.assertEqual(waits, 2)
+        self.assertEqual(waits, 3)
         for text in ["on a\n    start dsa_x\non b\n    wait_for_prop init.svc.dsa_x stopped\n",
                      "on a\n    start dsa_x\n    setprop init.svc.dsa_x stopped\n"
                      "on b\n    wait_for_prop init.svc.dsa_x stopped\n"]:
@@ -12619,6 +12619,186 @@ class HostCertificatesImageTests(KeyMintKeyImageTests):
         for text in expected:
             self.assertTrue(any(text in p for p in problems), (text, problems))
         self.assertEqual(len(problems), len(expected), problems)
+
+
+class AppHashesImageTests(KeyMintKeyImageTests):
+    """The guest image's side of the hashes of its own apps, which Android's network watchlist
+    service takes from its cache instead of reading every app: the table made of the image's own
+    files, and the script that never leaves an older cache in place."""
+
+    # The key's tests run once, in the class they belong to.
+    test_fr36_keymint_root_key_is_fetched_once_before_keymint_starts = None
+    test_fr36_only_keymint_reads_its_root_key = None
+    test_fr36_check_image_names_what_the_root_key_lacks = None
+
+    BLUETOOTH = "SYSTEM/apex/com.android.bt.apex"
+    BLUETOOTH_APP = "apex/com.android.bt/app/Bluetooth@X/Bluetooth.apk"
+
+    def _files(self, app=b"an app", apex=b"\x0a\x0ecom.android.bt", bluetooth=b"bluetooth"):
+        """The files of an image as modify() leaves them, with apps in its partitions and an APEX,
+        and with what compile_apps adds: the table and the record of the APEXes."""
+        with tempfile.TemporaryDirectory() as tmp, self._modify(Path(tmp)) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        files.update({
+            "SYSTEM/framework/framework-res.apk": b"resources",
+            "PRODUCT/app/webview/webview.apk": app,
+            "SYSTEM_EXT/priv-app/B/B.apk": b"b",
+            "VENDOR/overlay/C.apk": b"c",
+            self.BLUETOOTH: _apk({"apex_manifest.pb": apex}),
+        })
+        modules = {"com.android.bt": self.BLUETOOTH}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / self.BLUETOOTH_APP
+            path.parent.mkdir(parents=True)
+            path.write_bytes(bluetooth)
+            table, hashed = make_image.image_apk_hashes(self._zip(files), Path(tmp), modules)
+        files[make_image.APK_HASHES] = table.encode()
+        files[make_image.APEX_RECORD] = json.dumps({"modules": modules, "hashed": hashed}).encode()
+        files[make_image.SYSTEM_FS_CONFIG] += b"\nsystem/etc/dsa/apk-hashes 0 0 644 capabilities=0x0\n"
+        return files
+
+    @staticmethod
+    def _zip(files):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as z:
+            for name, content in files.items():
+                z.writestr(name, content)
+        return zipfile.ZipFile(data)
+
+    def _table(self, files):
+        return make_image.parse_apk_hash_table(files[make_image.APK_HASHES].decode())
+
+    def test_nfr2_the_table_has_the_hash_of_every_app_of_the_image(self):
+        table = self._table(self._files())
+        expected = {
+            "/system/framework/framework-res.apk": b"resources",
+            "/product/app/webview/webview.apk": b"an app",
+            "/system_ext/priv-app/B/B.apk": b"b",
+            "/vendor/overlay/C.apk": b"c",
+            "/" + self.BLUETOOTH_APP: b"bluetooth",
+        }
+        for path, data in expected.items():
+            self.assertEqual(table[path], (hashlib.sha256(data).hexdigest(), len(data)), path)
+
+    def test_nfr2_another_image_has_another_table(self):
+        # The same size, so only the content tells them apart.
+        first, second = self._table(self._files(app=b"an app")), self._table(self._files(app=b"an APP"))
+        webview = "/product/app/webview/webview.apk"
+        self.assertNotEqual(first[webview], second[webview])
+        self.assertEqual({p: r for p, r in first.items() if p != webview},
+                         {p: r for p, r in second.items() if p != webview})
+
+    def test_nfr2_check_image_refuses_a_table_of_another_image(self):
+        files = self._files()
+        self.assertEqual(make_image.watchlist_problems(self._zip(files)), [])
+        other = self._files(app=b"an APP")
+        problems = make_image.watchlist_problems(self._zip({**other, make_image.APK_HASHES: files[make_image.APK_HASHES]}))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("another hash for /product/app/webview/webview.apk", problems[0])
+        # An APEX is not unpacked again: it has to be the very one the table was made from.
+        problems = make_image.watchlist_problems(self._zip(
+            {**files, self.BLUETOOTH: _apk({"apex_manifest.pb": b"\x0a\x0ecom.android.bt", "x": b"1"})}))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("made from another com.android.bt", problems[0])
+        # An app put into the image, or taken out of it, after the table was made.
+        problems = make_image.watchlist_problems(self._zip({**files, "PRODUCT/app/N/N.apk": b"n"}))
+        self.assertTrue(any("does not speak of /product/app/N/N.apk" in p for p in problems), problems)
+        gone = {name: data for name, data in files.items() if name != "VENDOR/overlay/C.apk"}
+        problems = make_image.watchlist_problems(self._zip(gone))
+        self.assertTrue(any("speaks of /vendor/overlay/C.apk" in p for p in problems), problems)
+
+    def test_nfr2_the_built_partition_holds_the_files_the_table_is_of(self):
+        table = {"/product/app/A/A.apk": (hashlib.sha256(b"a").hexdigest(), 1)}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "A.apk"
+            path.write_bytes(b"a")
+            built = {"PRODUCT/app/A/A.apk": path}
+            self.assertEqual(make_image.built_apk_problems("PRODUCT", table, built), [])
+            self.assertEqual(make_image.built_apk_problems("VENDOR", table, {}), [])
+            self.assertEqual(len(make_image.built_apk_problems("PRODUCT", table, {})), 1)
+            path.write_bytes(b"b")
+            problems = make_image.built_apk_problems("PRODUCT", table, built)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("would report a wrong one", problems[0])
+
+    def test_nfr2_a_module_with_two_apexes_is_left_to_android(self):
+        manifest = _apk({"apex_manifest.pb": b"\x0a\x0ecom.android.bt"})
+        names = {self.BLUETOOTH: manifest, "VENDOR/apex/com.android.bt.other.apex": manifest}
+        self.assertEqual(make_image.repeated_modules(names, names.__getitem__), {"com.android.bt"})
+
+    def test_nfr2_no_cache_of_another_image_stays_in_place(self):
+        script = (self.HERE / "dsa-watchlist.rc").read_text()
+        early = self._block(script, "on post-fs-data\n")
+        late = self._block(script, "on load-bpf-programs\n")
+        self.assertEqual(early + late, [line.strip() for line in make_image.WATCHLIST_SCRIPT])
+        # What an older image left goes before anything else is done, whatever becomes of the rest.
+        self.assertEqual(early[1], "rm /data/system/file_hash_cache")
+        self.assertIn("mkdir /dev/dsa_apk_hashes 0700 system system", early)
+        self.assertGreater(make_image.WATCHLIST_RC, make_image.GAPPS_RC)
+        self.assertGreater(make_image.WATCHLIST_RC, make_image.CELLULAR_RC)
+        service = self._block((self.HERE / "dsa-channeld.rc").read_text(), make_image.APK_HASHES_SERVICE)
+        for option in ["user system", "group system", "oneshot", "disabled"]:
+            self.assertIn(option, service)
+        source = (self.HERE.parent / "channeld" / "src" / "apk_hashes.rs").read_text()
+        for line in ['pub const MODE: &str = "--apk-hashes";', 'pub const TABLE: &str = "/system/etc/dsa/apk-hashes";',
+                     'pub const FOLDER: &str = "/dev/dsa_apk_hashes";', 'pub const CACHE: &str = "file_hash_cache";',
+                     ".mode(0o600)"]:
+            self.assertIn(line, source)
+        self.assertIs(make_image.FRAMEWORK_OVERLAY_BOOLEANS["config_watchlistUseFileHashesCache"], True)
+
+    def test_nfr2_the_cache_is_ready_before_system_server_in_every_android_release_and_processor(self):
+        supported = json.loads((Path(make_image.__file__).parents[2] / "android-versions.json").read_text())
+        late_inits = HostCertificatesImageTests.LATE_INIT_BY_ANDROID
+        self.assertEqual(sorted(late_inits), sorted(str(m) for m in supported["supported_majors"]))
+        files = self._files()
+        for android, late_init in late_inits.items():
+            for arch in sorted(make_image.ARCHES):
+                with self.subTest(android=android, arch=arch):
+                    make_image.use_arch(arch)
+                    self.addCleanup(make_image.use_arch, make_image.DEFAULT_ARCH)
+                    # The zygote starts first, and system_server waits for the last of these.
+                    ordered = make_image.with_zygote_first(late_init, True)
+                    late = dict(make_image.rc_sections(ordered))["on late-init"]
+                    steps = ["trigger zygote-start", "trigger load-bpf-programs", "trigger dsa-network-programs"]
+                    self.assertEqual([command for command in late if command in steps], steps)
+                    # A framework whose system_server does not wait has the programs before its zygote.
+                    plain = make_image.with_zygote_first(late_init, False)
+                    for text in (ordered, plain):
+                        self.assertEqual(make_image.watchlist_problems(
+                            self._zip({**files, make_image.INIT_RC: text.encode()})), [])
+                    # The programs after the zygote, with nothing that system_server waits for.
+                    unsaid = ordered.replace("    trigger dsa-network-programs\n", "")
+                    problems = make_image.watchlist_problems(
+                        self._zip({**files, make_image.INIT_RC: unsaid.encode()}))
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn("before system_server runs", problems[0])
+
+    def test_nfr2_only_the_daemon_and_system_server_write_the_hashes(self):
+        files = self._files()
+        self.assertIn(make_image.APK_HASHES_CONTEXT,
+                      files["VENDOR/etc/selinux/vendor_file_contexts"].decode().splitlines())
+        self.assertIn("system/etc/init/dsa-watchlist.rc 0 0 644 capabilities=0x0",
+                      files[make_image.SYSTEM_FS_CONFIG].decode().splitlines())
+        policy = (self.HERE / "sepolicy" / "apk-hashes.cil").read_text()
+        for rule in ["(allow init dsa_apk_hashes_file (dir (create search getattr setattr open read write add_name relabelto)))",
+                     "(allow dsa_channeld dsa_apk_hashes_file (file (create read write open getattr rename unlink)))",
+                     "(allow system_server dsa_apk_hashes_file (file (create read write open getattr map)))",
+                     "(allow dsa_channeld apex_info_file (file (read open getattr)))"]:
+            self.assertIn(rule, policy)
+        files["SYSTEM/etc/selinux/plat_sepolicy.cil"] += (
+            b"\n(allow untrusted_app dsa_apk_hashes_file (file (write open)))\n")
+        problems = make_image.watchlist_problems(self._zip(files))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("untrusted_app", problems[0])
+
+    def test_nfr2_check_image_names_what_the_app_hashes_lack(self):
+        files = self._files()
+        del files[make_image.WATCHLIST_RC], files[make_image.APK_HASHES]
+        files["VENDOR/etc/selinux/vendor_file_contexts"] = b"/vendor/bin/sh u:object_r:vendor_shell_exec:s0\n"
+        problems = make_image.watchlist_problems(self._zip(files))
+        for text in ["dsa-watchlist.rc is missing", "vendor_file_contexts lacks", "apk-hashes is missing"]:
+            self.assertTrue(any(text in p for p in problems), (text, problems))
+        self.assertEqual(len(problems), 3, problems)
 
 
 INSETS_POLICY = "Lcom/android/server/wm/InsetsPolicy;->enforceInsetsPolicyForTarget"
