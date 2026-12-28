@@ -6407,6 +6407,26 @@ CACERTS_SCRIPT = [
     f"    mount none {CACERTS_DIR}/conscrypt /apex/com.android.conscrypt/cacerts bind",
     f"    mount none {CACERTS_DIR}/system /system/etc/security/cacerts bind",
 ]
+# The hashes of the image's own apps, for Android's network watchlist service, which would read
+# every app whole for them once a day and on a new /data (dsa-watchlist.rc). The table is made of
+# the very files the partitions are built from (apk_hash_table), in each image anew: Android tells
+# a file from another by its time alone, which is the same in every image.
+WATCHLIST_RC = "SYSTEM/etc/init/dsa-watchlist.rc"
+APK_HASHES = "SYSTEM/etc/dsa/apk-hashes"
+APK_HASHES_SERVICE = "service dsa_apk_hashes /vendor/bin/dsa-channeld --apk-hashes"
+APK_HASHES_DIR = "/dev/dsa_apk_hashes"
+APK_HASHES_CONTEXT = f"{APK_HASHES_DIR}(/.*)? u:object_r:dsa_apk_hashes_file:s0"
+WATCHLIST_CACHE = "/data/system/file_hash_cache"
+WATCHLIST_SCRIPT = [
+    "on post-fs-data",
+    f"    rm {WATCHLIST_CACHE}",
+    f"    mkdir {APK_HASHES_DIR} 0700 system system",
+    f"    symlink {APK_HASHES_DIR}/file_hash_cache {WATCHLIST_CACHE}",
+    "    setprop init.svc.dsa_apk_hashes stopped",
+    "    start dsa_apk_hashes",
+    "on dsa-before-zygote",
+    "    wait_for_prop init.svc.dsa_apk_hashes stopped",
+]
 # The agent: a privileged app in system_ext, signed with the platform key, which reports
 # each app task to the host and starts and ends tasks for it. The framework refuses to boot
 # when a privileged app requests a privileged permission its allowlist does not grant.
@@ -6853,6 +6873,9 @@ FRAMEWORK_OVERLAY_BOOLEANS = {
     "config_enableGeocoderOverlay": False,
     "config_navBarDefaultTransparent": True,
     "config_navBarNeedsScrim": False,
+    # The network watchlist service takes the image's own apps' hashes from its cache, which
+    # dsa-watchlist.rc fills, instead of reading every app.
+    "config_watchlistUseFileHashesCache": True,
 }
 # The device configurator: the package the framework lets write DeviceConfig, Android's server
 # flags (WRITE_DEVICE_CONFIG and WRITE_ALLOWLISTED_DEVICE_CONFIG are "configurator"
@@ -7559,6 +7582,8 @@ def update_vendor_file_contexts(fc_text, channeld=False, hwcomposer=False, power
         entries.append((f"{KEYMINT_KEY_DIR}(", KEYMINT_KEY_CONTEXT))
         # The host's root certificates, which the daemon writes and every domain reads.
         entries.append((f"{CACERTS_DIR}(", CACERTS_CONTEXT))
+        # The hashes of the image's apps, which the daemon writes and system_server reads.
+        entries.append((f"{APK_HASHES_DIR}(", APK_HASHES_CONTEXT))
         entries.append((f"{ADB_KEY_DIR}(", ADB_KEY_CONTEXT))
     if hwcomposer:
         entries.append((r"/vendor/bin/hw/dsa-hwcomposer", HWCOMPOSER_CONTEXT))
@@ -7815,6 +7840,7 @@ GPU_RESET_POLICY = HERE / "sepolicy/gpu-reset.cil"
 ON_CALL_POLICY = HERE / "sepolicy/on-call.cil"
 SU_POLICY = HERE / "sepolicy/su.cil"
 CACERTS_POLICY = HERE / "sepolicy/cacerts.cil"
+APK_HASHES_POLICY = HERE / "sepolicy/apk-hashes.cil"
 
 # What root elevation needs of the policy, each with what goes wrong without it.
 ROOT_ELEVATION_RULES = {
@@ -8013,6 +8039,146 @@ def keymint_key_problems(names, read):
         if others:
             problems.append(f"the SELinux policy lets {', '.join(others)} read KeyMint's root key")
     return problems
+
+
+def partition_apks(infos):
+    """Every APK of the partitions in a target_files' ZipInfos, by its path on the device: apps,
+    overlays and framework-res.apk. A symbolic link is none."""
+    return {device_path(i.filename): i.filename for i in infos
+            if i.filename.endswith(".apk") and i.filename.split("/", 1)[0] in PARTITION_DIRS
+            and not stat.S_ISLNK(i.external_attr >> 16)}
+
+
+def apk_hash_table(files):
+    """The table of APK_HASHES for `files` ({path on the device: its bytes, or a function that
+    gives them}): the SHA-256, the size and the path of each, in the order of the paths."""
+    lines = []
+    for path, data in sorted(files.items()):
+        if re.search(r"[\s,]", path):
+            continue  # not a path the cache can hold: Android reads it
+        data = data() if callable(data) else data
+        lines.append(f"{hashlib.sha256(data).hexdigest()} {len(data)} {path}\n")
+    return "".join(lines)
+
+
+def parse_apk_hash_table(text):
+    """{path: (SHA-256, size)} of a table apk_hash_table made."""
+    rows = (line.split(" ", 2) for line in text.splitlines())
+    return {path: (digest, int(size)) for digest, size, path in rows}
+
+
+def repeated_modules(names, read):
+    """The modules more than one APEX of the image is of. Which of them a boot activates is not
+    known here, so nothing is said of their apps."""
+    found = [apex_module_name(read(name)) for name in names
+             if re.fullmatch(rf"(?:{'|'.join(PARTITION_DIRS)})/apex/[^/]+\.c?apex", name)]
+    return {module for module in found if found.count(module) > 1}
+
+
+def image_apk_hashes(z, root, modules):
+    """The table of the apps of the target_files `z` and of its APEXes, unpacked under
+    `root`/apex, and the SHA-256 of each APEX of `modules` ({module: member}) with an app in it, which
+    says later whether the table is still of the APEXes the image ships."""
+    files = {path: (lambda member=member: z.read(member)) for path, member in partition_apks(z.infolist()).items()}
+    repeated = repeated_modules(z.namelist(), z.read)
+    apexes = {}
+    for kind in ("app", "priv-app"):
+        for path in sorted((root / "apex").glob(f"*/{kind}/**/*.apk")):
+            module = path.relative_to(root / "apex").parts[0]
+            if module in repeated or module not in modules or path.is_symlink():
+                continue
+            files["/" + path.relative_to(root).as_posix()] = path.read_bytes
+            if module not in apexes:
+                apexes[module] = hashlib.sha256(z.read(modules[module])).hexdigest()
+    return apk_hash_table(files), apexes
+
+
+def built_apk_problems(partition, table, built):
+    """What the image built of `partition` holds other than the table of APK_HASHES says, given
+    the APKs in it ({target_files member: path})."""
+    folder = f"/{PARTITION_DIRS[partition]}/"
+    expected = {path: row for path, row in table.items() if path.startswith(folder)}
+    found = {device_path(name): path for name, path in built.items() if name.endswith(".apk")}
+    problems = [f"{APK_HASHES} speaks of {path}, which the {folder} image has not"
+                for path in sorted(set(expected) - set(found))]
+    for path in sorted(set(expected) & set(found)):
+        data = found[path].read_bytes()
+        if expected[path] != (hashlib.sha256(data).hexdigest(), len(data)):
+            problems.append(f"{APK_HASHES} has another hash for {path} than the file in the {folder} image, so "
+                            "Android would report a wrong one")
+    return problems
+
+
+def watchlist_problems(z):
+    """Returns what the signed target_files `z` lacks for the hashes of the image's own apps: the
+    table, a row in it that is not of the file the image has, the service that makes the network
+    watchlist's cache of it, the script that puts the cache in place of an older one before the
+    zygote starts, the folder's label, and the policy that lets only the daemon and system_server
+    write it."""
+    names, read = z.namelist(), z.read
+    problems = []
+    rc = read(CHANNELD_RC).decode() if CHANNELD_RC in names else ""
+    service = rc[rc.find(APK_HASHES_SERVICE):].split("\n\n", 1)[0].splitlines() if APK_HASHES_SERVICE in rc else []
+    for line, why in [
+        (APK_HASHES_SERVICE, "nothing writes the hashes where Android looks"),
+        ("    user system", "system_server, which runs as system, cannot read the file"),
+        ("    oneshot", "init would write the file again, over what Android added to it"),
+    ]:
+        if line not in service:
+            problems.append(f"{CHANNELD_RC} lacks \"{line.strip()}\" for the hashes of the apps, so {why}")
+    if WATCHLIST_RC not in names:
+        problems.append(f"{WATCHLIST_RC} is missing, so a cache of another image's hashes may stay in use")
+    else:
+        text = read(WATCHLIST_RC).decode()
+        script = [line.rstrip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        if script != WATCHLIST_SCRIPT:
+            problems.append(f"{WATCHLIST_RC} does not run exactly {'; '.join(s.strip() for s in WATCHLIST_SCRIPT)}")
+        problems += endless_waits(WATCHLIST_RC, rc_sections(text))
+        # init reads the scripts by name, and runs one trigger's actions in that order.
+        for over in (GAPPS_RC, CELLULAR_RC):
+            if over in names and over > WATCHLIST_RC:
+                problems.append(f"{WATCHLIST_RC} runs before {over} lays its apps over the image's")
+    contexts = (read("VENDOR/etc/selinux/vendor_file_contexts").decode().splitlines()
+                if "VENDOR/etc/selinux/vendor_file_contexts" in names else [])
+    if APK_HASHES_CONTEXT not in contexts:
+        problems.append(f"vendor_file_contexts lacks \"{APK_HASHES_CONTEXT}\", so the daemon may not write the "
+                        "hashes")
+    if "SYSTEM/etc/selinux/plat_sepolicy.cil" in names:
+        policy = read("SYSTEM/etc/selinux/plat_sepolicy.cil").decode()
+        rules = re.findall(r"\(allow\s+(\S+)\s+dsa_apk_hashes_file\s+\(\s*file\s+\(([^)]*)\)", policy)
+        writers = {who for who, perms in rules if {"write", "create", "append"} & set(perms.split())}
+        if writers != {"dsa_channeld", "system_server"}:
+            problems.append(f"the SELinux policy lets {', '.join(sorted(writers)) or 'nobody'} write the hashes of the "
+                            "apps, not the daemon and system_server alone")
+    if APK_HASHES not in names:
+        return problems + [f"{APK_HASHES} is missing, so Android reads every app of the image each day"]
+    config = read(SYSTEM_FS_CONFIG).decode().splitlines() if SYSTEM_FS_CONFIG in names else []
+    if f"{device_path(APK_HASHES)[1:]} 0 0 644 capabilities=0x0" not in config:
+        problems.append(f"{SYSTEM_FS_CONFIG} does not give {APK_HASHES} its owner and mode")
+    table = parse_apk_hash_table(read(APK_HASHES).decode())
+    apks = partition_apks(z.infolist())
+    for path in sorted({p for p in table if not in_an_apex(p)} | {p for p in apks if not re.search(r"[\s,]", p)}):
+        if path not in table:
+            problems.append(f"{APK_HASHES} does not speak of {path}")
+        elif path not in apks:
+            problems.append(f"{APK_HASHES} speaks of {path}, which the image has not")
+        else:
+            data = read(apks[path])
+            if table[path] != (hashlib.sha256(data).hexdigest(), len(data)):
+                problems.append(f"{APK_HASHES} has another hash for {path} than the image's file, so Android would "
+                                "report a wrong one")
+    record = json.loads(read(APEX_RECORD)) if APEX_RECORD in names else {}
+    hashed, modules = record.get("hashed", {}), record.get("modules", {})
+    for module in sorted({path.split("/")[2] for path in table if in_an_apex(path)}):
+        member = modules.get(module)
+        if member not in names or hashlib.sha256(read(member)).hexdigest() != hashed.get(module):
+            problems.append(f"{APK_HASHES} was made from another {module} than the image ships")
+    return problems
+
+
+def in_an_apex(path):
+    """Whether a path on the device is in an APEX."""
+    return path.startswith("/apex/")
 
 
 def endless_waits(name, sections, service=r"dsa_\w+"):
@@ -8575,6 +8741,8 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                 plat_patched += "\n" + TERMINAL_POLICY.read_text()
                 # The host's root certificates among Android's system certificates.
                 plat_patched += "\n" + CACERTS_POLICY.read_text()
+                # The hashes of the image's apps, for the network watchlist service.
+                plat_patched += "\n" + APK_HASHES_POLICY.read_text()
             if has_power:
                 # The power and health HALs reach the daemon.
                 plat_patched += "\n" + POWER_POLICY.read_text()
@@ -8840,6 +9008,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
                                                  + (["system/etc/init/dsa-su-guard.rc 0 0 644 capabilities=0x0",
                                                      "system/etc/init/dsa-keymint-key.rc 0 0 644 capabilities=0x0",
                                                      "system/etc/init/dsa-cacerts.rc 0 0 644 capabilities=0x0",
+                                                     "system/etc/init/dsa-watchlist.rc 0 0 644 capabilities=0x0",
                                                      "system/xbin 0 2000 755 capabilities=0x0"]
                                                     if channeld_payload is not None else [])
                                                  + (["system/bin/su 0 0 755 capabilities=0x0"]
@@ -8984,6 +9153,7 @@ def modify(source, dest, graphics_library=None, vulkan_driver=None, otatools=Non
             zout.writestr(SU_GUARD_RC, (HERE / "dsa-su-guard.rc").read_bytes())
             zout.writestr(KEYMINT_KEY_RC, (HERE / "dsa-keymint-key.rc").read_bytes())
             zout.writestr(CACERTS_RC, (HERE / "dsa-cacerts.rc").read_bytes())
+            zout.writestr(WATCHLIST_RC, (HERE / "dsa-watchlist.rc").read_bytes())
             zout.writestr(CHANNEL_MANIFEST, (HERE / "dsa-channel-manifest.xml").read_bytes())
         if su_payload is not None:
             zout.writestr(SU_CLIENT_BINARY, su_payload)
@@ -11221,8 +11391,10 @@ def built_image_problems(signed, otatools, work, env):
         bootclasspath = (oat_key_values(z.read(FRAMEWORK_ODEX)).get("bootclasspath", "")
                          if FRAMEWORK_ODEX in names else "")
         jars = {system_jar_member(jar) for jar in bootclasspath.split(":") if jar} - {None}
+        hashes = parse_apk_hash_table(z.read(APK_HASHES).decode()) if APK_HASHES in names else {}
         for partition, folder_name in PARTITION_DIRS.items():
-            if not any(partition_image_checked(n, partition, jars) for n in names):
+            if not any(partition_image_checked(n, partition, jars)
+                       or n.startswith(partition + "/") and n.endswith(".apk") for n in names):
                 continue
             member = f"{PARTITION_IMAGES_FOLDER}{folder_name}.img"
             if member not in names:
@@ -11231,7 +11403,9 @@ def built_image_problems(signed, otatools, work, env):
             folder = work / "image-check" / folder_name
             shutil.rmtree(folder, ignore_errors=True)
             tree = extract_partition_image(z, member, otatools, folder, env)
-            built = {name: path for name, path in image_tree_members(tree, partition).items()
+            members = image_tree_members(tree, partition)
+            problems += built_apk_problems(partition, hashes, members)
+            built = {name: path for name, path in members.items()
                      if partition_image_checked(name, partition, jars)}
             problems += partition_image_problems(partition, names, z.read, set(built),
                                                  lambda name: built[name].read_bytes(), bootclasspath)
@@ -11401,8 +11575,14 @@ def compile_apps(signed, tools_zip, otatools, work, env, profiles=None, publishe
         apps = apex_apps(root, device)
         compile_apex_apps(apps, root, out, dex2oat, extra, env, bootclasspath, boot_images, expected,
                           compiled, sizes, rules)
+        # The files the partitions are built from are all as they stay now.
+        table, hashed = image_apk_hashes(z, root, modules)
+        compiled[APK_HASHES] = table.encode()
+        rules.setdefault(SYSTEM_FS_CONFIG, []).append(
+            f"{device_path(APK_HASHES)[1:]} 0 0 644 capabilities=0x0")
         compiled[APEX_RECORD] = json.dumps({
             "modules": modules,
+            "hashed": hashed,
             "apps": apps,
             "libraries": {path: None if data is None else data.decode() for path, data in apex_files.items()},
         }, indent=2, sort_keys=True).encode()

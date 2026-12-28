@@ -1,0 +1,29 @@
+# The hashes of the image's own apps, for Android's network watchlist service, which reports the
+# SHA-256 of every app's APK once a day, and at once on a new /data. It would read some 500 MiB
+# of the system's disk for them. The image carries them (/system/etc/dsa/apk-hashes, which
+# make-image.py makes from the files it builds the partitions from), and the service takes them
+# from its cache, /data/system/file_hash_cache (config_watchlistUseFileHashesCache).
+#
+# Android believes a line of the cache as long as the file's time is the one in it, and the files
+# of every image have the same times. So a cache must never outlive the image it is of: it is in a
+# tmpfs folder, and Android finds a link to it. Whatever is at the link's place is taken away
+# first, in each boot. dsa-channeld --apk-hashes (dsa-channeld.rc) then writes the cache from the
+# image's table, leaving out every file that is not certainly the image's own. What Android adds
+# for the apps the user installed goes into the same file, and is gone with the boot.
+#
+# It starts once apexd has mounted the APEXes and the Google apps and telephony are laid over the
+# system: init reads the scripts of this folder by name and runs one trigger's actions in that
+# order, so this script's name comes after dsa-gapps.rc and dsa-cellular.rc. It looks at the size
+# and time of some hundred files and reads none of them, and is waited for before the zygote
+# starts, so the cache is there before system_server reads it. The wait ends in every case, as
+# dsa-cacerts.rc says of its own: init says nothing of a service it cannot start, so "stopped" is
+# said first. Without the cache Android reads the apps, as it does on a phone.
+on post-fs-data
+    rm /data/system/file_hash_cache
+    mkdir /dev/dsa_apk_hashes 0700 system system
+    symlink /dev/dsa_apk_hashes/file_hash_cache /data/system/file_hash_cache
+    setprop init.svc.dsa_apk_hashes stopped
+    start dsa_apk_hashes
+
+on dsa-before-zygote
+    wait_for_prop init.svc.dsa_apk_hashes stopped
