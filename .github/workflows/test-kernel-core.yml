@@ -109,7 +109,7 @@ jobs:
   build:
     name: Build the core's kernel (x86_64)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       DSX_KERNEL_OUT: ${{ github.workspace }}/.scratch/kernel-core/out
       DSX_KERNEL_KEEP_GOING: ${{ inputs.keep_going && '1' || '' }}
@@ -124,7 +124,8 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: time_macros,include_file_mtime,include_file_ctime
       CCACHE_COMPRESS: "1"
-      CCACHE_MAXSIZE: 400M
+      # Two kernels, one with the checks and one without.
+      CCACHE_MAXSIZE: 700M
       # What kbuild writes into the kernel about who built it, and when, so that the same
       # source is the same object on every run.
       KBUILD_BUILD_TIMESTAMP: "2000-01-01 00:00:00 UTC"
@@ -161,10 +162,19 @@ jobs:
       - name: Fetch the source if it is not there, and put the compiler cache to use
         run: bash .github/scripts/kernel/core-build.sh setup
 
+      # With the checks of a kernel made to be tested, but where it is timed against another commit's.
       - name: Configure the kernel
+        env:
+          AGAINST: ${{ inputs.against }}
         run: |
           cp dsx/kernel/linux/tests/init.config "$DSX_KERNEL_CONFIG"
+          if [ -z "$AGAINST" ]; then cat dsx/kernel/linux/tests/checks.config >> "$DSX_KERNEL_CONFIG"; fi
           dsx/kernel/linux/build.sh config
+          if [ -z "$AGAINST" ]; then
+            while read -r option; do
+              grep -qx "$option" "$DSX_KERNEL_OUT/.config" || { echo "the kernel has no $option"; exit 1; }
+            done < <(grep '^CONFIG_' dsx/kernel/linux/tests/checks.config)
+          fi
           grep -c '=y' "$DSX_KERNEL_OUT/.config"
 
       # When this fails, it ends at the first error, with the end of the compiler's output
@@ -213,6 +223,36 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: core-kernel-image
+          path: |
+            .scratch/kernel-core/out/vmlinux
+            .scratch/kernel-core/out/disk.erofs
+            .scratch/kernel-core/out/first.cpio
+            .scratch/kernel-core/out/first-4000.cpio
+            .scratch/kernel-core/out/data.img
+            .scratch/kernel-core/out/data.cut
+            .scratch/kernel-core/out/data.longer
+            .scratch/kernel-core/out/data.broken
+            .scratch/kernel-core/out/data.super
+          if-no-files-found: error
+          retention-days: 3
+
+      # The checks take time at every list and page that the kernel uses, and the first program looks at
+      # how long some things take. So its whole run on Windows is with a kernel that has none, as the
+      # products' have. The first program and its disks are the same.
+      - name: Build the same kernel without the checks
+        if: ${{ inputs.against == '' }}
+        run: |
+          cp dsx/kernel/linux/tests/init.config "$DSX_KERNEL_CONFIG"
+          dsx/kernel/linux/build.sh config
+          if grep -E '^CONFIG_(DEBUG_LIST|HOSTED_TEST_PAGES_USED|HOSTED_TEST_ONE_PROCESSOR)=y' "$DSX_KERNEL_OUT/.config"; then
+            echo "the kernel without the checks has some"; exit 1
+          fi
+          bash .github/scripts/kernel/core-build.sh build
+
+      - name: Upload the kernel without the checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-kernel-image-without-checks
           path: |
             .scratch/kernel-core/out/vmlinux
             .scratch/kernel-core/out/disk.erofs
@@ -2140,10 +2180,10 @@ jobs:
             core-kernel-cargo-windows-${{ runner.os }}-${{ hashFiles('dsx/Cargo.lock') }}-
             core-kernel-cargo-windows-${{ runner.os }}-
 
-      - name: Download the kernel
+      - name: Download the kernel without the checks
         uses: actions/download-artifact@v4
         with:
-          name: core-kernel-image
+          name: core-kernel-image-without-checks
           path: .scratch/kernel-core/out
 
       # The whole way: the kernel's process starts a host process for the program, the
@@ -2473,11 +2513,17 @@ jobs:
             core-kernel-cargo-windows-${{ runner.os }}-${{ hashFiles('dsx/Cargo.lock') }}-
             core-kernel-cargo-windows-${{ runner.os }}-
 
-      - name: Download the kernel
+      - name: Download the kernel with the checks
         uses: actions/download-artifact@v4
         with:
           name: core-kernel-image
           path: .scratch/kernel-core/out
+
+      - name: Download the kernel without the checks
+        uses: actions/download-artifact@v4
+        with:
+          name: core-kernel-image-without-checks
+          path: .scratch/kernel-core/without-checks
 
       # Memory that goes from under a partition has to be gone for a processor that is made later too. On these
       # computers it was not always. What is found is said and fails nothing here.
@@ -2491,19 +2537,31 @@ jobs:
           cat "$RUNNER_TEMP/stale.txt"
           { echo '```'; cat "$RUNNER_TEMP/stale.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
+      # What a page that was given back reads as, once its memory was taken for something else. The kernel
+      # takes that for what it was last, or zeros. What is found is said and fails nothing here.
+      - name: See what a page reads as that was given back
+        timeout-minutes: 10
+        continue-on-error: true
+        working-directory: dsx
+        run: |
+          cargo build -q --release -p dsx-memory --example older
+          timeout 500 target/release/examples/older.exe fill > "$RUNNER_TEMP/older.txt" 2>&1 || echo "it ended with $?" >> "$RUNNER_TEMP/older.txt"
+          cat "$RUNNER_TEMP/older.txt"
+          { echo '```'; cat "$RUNNER_TEMP/older.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
       # The build of the whole run of the first program, which counts nothing: one that counts takes
       # other times, and may hide what goes wrong.
-      - name: Begin the kernel's first program again and again
+      - name: Begin the first program again and again, with a kernel without checks
         working-directory: dsx
         env:
           ECHO_PIPE: '\\.\pipe\dsx.test.echo'
         run: |
           cargo build -q -p dsx-process --bins --example lose --example echo
-          bash ../.github/scripts/kernel/again.sh whole ../.scratch/kernel-core/out "$RUNNER_TEMP" 10 target/debug
+          bash ../.github/scripts/kernel/again.sh whole ../.scratch/kernel-core/without-checks "$RUNNER_TEMP" 10 target/debug
 
       # Last, as these are other builds of the kernel's program and its guest processes' than the ones
       # above: they say what a thread did last.
-      - name: Have the first program run another in thousands of processes
+      - name: Have the first program run another in thousands of processes, with a kernel with checks
         if: ${{ !cancelled() }}
         working-directory: dsx
         env:
@@ -2511,6 +2569,38 @@ jobs:
         run: |
           cargo build -q -p dsx-process --bins --features settle-dump
           bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 8 target/debug
+
+      # What the kernel gives back when the computer's memory is short, hundreds of times over: it is told so
+      # as often as the file says.
+      - name: Have the first program run another while memory is short, with a kernel with checks
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          echo "20 30" > target/debug/pressure-trial.txt
+          echo "memory is short for 20 ms of every 50:  " >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 4 target/debug || failed=1
+          rm -f target/debug/pressure-trial.txt
+          grep -a "pressure: told" "$RUNNER_TEMP/guest-1.txt" | tail -n 2
+          exit $failed
+
+      # The same, and what the kernel gave back of the records of its pages reads as it was some time before:
+      # what is in discarded memory is undefined, and the kernel goes by nothing in it.
+      - name: Have the records that were given back read as they were earlier
+        if: ${{ !cancelled() }}
+        working-directory: dsx
+        env:
+          ECHO_PIPE: '\\.\pipe\dsx.test.echo'
+        run: |
+          echo "20 30 older" > target/debug/pressure-trial.txt
+          echo "the same, with records that read as they were earlier:  " >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          bash ../.github/scripts/kernel/again.sh many ../.scratch/kernel-core/out "$RUNNER_TEMP" 4 target/debug || failed=1
+          rm -f target/debug/pressure-trial.txt
+          grep -a "pressure: told" "$RUNNER_TEMP"/guest-*.txt | tail -n 4
+          exit $failed
 
       - name: Start thousands of children one after another
         if: ${{ !cancelled() && matrix.computer == 1 }}
@@ -2726,6 +2816,13 @@ jobs:
           if ! grep -a "hosted_gone: PASSED" "$RUNNER_TEMP/tests.txt"; then
             echo "a walk of a path did not go on where a folder went meanwhile" >&2
             grep -a "hosted_gone" "$RUNNER_TEMP/tests.txt" || true
+            tail -n 24 "$RUNNER_TEMP/tests.txt"
+            exit 1
+          fi
+          # A file that goes reads its entries as pages of a device only where they are.
+          if ! grep -a "hosted_marks: PASSED" "$RUNNER_TEMP/tests.txt"; then
+            echo "a file that went changed a page that it did not have" >&2
+            grep -a "hosted_marks" "$RUNNER_TEMP/tests.txt" || true
             tail -n 24 "$RUNNER_TEMP/tests.txt"
             exit 1
           fi

@@ -58,6 +58,8 @@ grep -Fq 'wsl.exe --terminate $distro' <<<"$code" ||
     fail 'the kernel check leaves its WSL distribution running'
 grep -Fq 'nice -n 19 make' <<<"$helper" || fail 'the kernel is not compiled at the lowest priority'
 grep -Fq -- '-j4)' <<<"$helper" || fail 'the kernel is not compiled on four cores'
+grep -Fq 'arches=(x86_64 tests arm64 wasm)' <<<"$helper" ||
+    fail 'the kernel is not compiled as the products have it and as the tests do'
 grep -Fq 'OMP_NUM_THREADS=4' <<<"$helper" || fail 'build.sh may use every core'
 
 # The check compiles each changed test program by itself. What one includes from its own folder is

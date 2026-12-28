@@ -506,6 +506,8 @@ with zipfile.ZipFile(image / "signed-target_files.zip") as z:
     # colours), Settings', Files', PermissionController's, PackageInstaller's and the share
     # sheet's, each built against this image's framework-res and the app it overlays.
     problems += make_image.system_overlay_problems(names, z.read)
+    # The framework's are in framework-res itself, so the zygote waits for no idmap2.
+    problems += make_image.framework_fold_problems(names, z.read)
     # The guest's display never turns by itself: the host turns each task's window.
     problems += make_image.display_rotation_problems(names, z.read)
     if "SYSTEM/etc/init/dsa-trace.rc" not in names:

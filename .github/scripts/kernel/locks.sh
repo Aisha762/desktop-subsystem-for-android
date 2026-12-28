@@ -34,5 +34,8 @@ for kind in spin_lock spin_lock_irq rw_lock rw_lock_irq mutex_lock rwsem_lock; d
   # Without the kernel's prover of locks the wrong uses among the cases are not found, as it says.
   grep -aq "testcases failed, as expected\|testcases passed" "$said" || failed "the calls of the kernel's locks failed its own test"
   grep -aq "$kind-torture:.*End of test: SUCCESS" "$said" || failed "the kernel's torture of $kind failed"
-  ! grep -aq "BUG:\|WARNING:\|!!!" "$said" || failed "the kernel found something wrong"
+  if grep -aq "BUG:\|WARNING:\|!!!" "$said"; then
+    grep -a -m 1 -A 40 "BUG:\|WARNING:\|!!!" "$said" >&2
+    failed "the kernel found something wrong"
+  fi
 done

@@ -338,7 +338,8 @@ jobs:
       # they would write the same files, and whichever links last wins: on the ARM64 runner
       # the Windows tests ran the macOS stand-in of dsa-app-window, which has no name or
       # icon and opens no window. So this runner's own host is tested with the rest of the
-      # workspace, and each other host in a target folder of its own.
+      # workspace, and the other hosts in another target folder, one after the other: each
+      # links its programs right before its own tests, and what both are built from is built once.
       #
       # Every test binary runs even after one fails (--no-fail-fast), and every host's run
       # goes ahead after a failure, so one run reports all the failing tests. Stopping at the
@@ -363,18 +364,19 @@ jobs:
           for host in "${others[@]}"; do excluded+=(--exclude "$host"); done
           cargo test --no-fail-fast --workspace "${excluded[@]}" || failed=1
           for host in "${others[@]}"; do
-            cargo test --no-fail-fast -p "$host" --target-dir "target/other-hosts/$host" || failed=1
+            cargo test --no-fail-fast -p "$host" --target-dir target/other-hosts || failed=1
           done
           exit "$failed"
 
       # Pictures of the top of a light and a dark app window as the task window draws its
-      # title bar, kept with the run.
+      # title bar, kept with the run. With the whole workspace, as its tests were built above: for one
+      # package alone cargo chooses other features, and builds most of the core once more.
       - name: Draw the title bar pictures
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         working-directory: dsx
         env:
           DSX_CAPTION_PICTURES: ${{ github.workspace }}/.scratch/caption-pictures
-        run: cargo test -p dsx-window --lib fr22_pictures_of_a_light_and_a_dark_app_window
+        run: cargo test --workspace --lib fr22_pictures_of_a_light_and_a_dark_app_window
 
       - name: Keep the title bar pictures
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -390,7 +392,7 @@ jobs:
         working-directory: dsx
         env:
           DSX_WIDGET_MENU_PICTURES: ${{ github.workspace }}/.scratch/widget-menu-pictures
-        run: cargo test -p dsx-window --lib fr12_pictures_of_the_widget_menu
+        run: cargo test --workspace --lib fr12_pictures_of_the_widget_menu
 
       - name: Keep the widget menu pictures
         if: ${{ !cancelled() && runner.os == 'Windows' }}
@@ -400,13 +402,14 @@ jobs:
           path: .scratch/widget-menu-pictures
 
       # Registers dsa-hostd as a real Windows service, reaches it through its named pipe and
-      # stops it. The runner's account is an administrator, which this needs.
+      # stops it. The runner's account is an administrator, which this needs. The packages are those of
+      # "Run the tests", so that nothing is built again.
       - name: Run the service test as an installed Windows service
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         env:
           DSA_SERVICE_TESTS: "1"
         run: |
-          cargo test -p dsa-host-windows --test service -- --nocapture
+          cargo test --workspace --exclude dsa-host-macos --exclude dsa-host-linux --test service -- --nocapture
 
   # The Linux host's compositor in a real Wayland session: a headless compositor stands in
   # for the desktop. With no DSA service to reach, the compositor connects to the display,
