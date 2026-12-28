@@ -34,6 +34,7 @@ pub mod adb_key;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod adb_link;
 pub mod aidl;
+pub mod apk_hashes;
 pub mod arm_translation;
 #[cfg(target_os = "android")]
 pub mod binder;

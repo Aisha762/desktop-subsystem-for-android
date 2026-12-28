@@ -1139,28 +1139,64 @@ jobs:
           sudo rm -rf "$work"
           sudo mkdir -p "$work"
           sudo chown "$USER" "$work"
-          subsystems/dsa/target/release/dsa-release direct-mapped-partitions subsystems/dsa/target/image/*/ "$work"
           failed=0
-          for copy in "$work"/*.copy.img; do
-            name="$(basename "$copy" .copy.img)"
-            echo "::group::$name"
-            ls -l "$work/$name.original.img" "$copy"
-            fsck.erofs "$copy" || { echo "::error::fsck.erofs refuses the copy of $name"; failed=1; }
-            sudo fsck.erofs --extract="$work/a" --preserve "$work/$name.original.img" >/dev/null
-            sudo fsck.erofs --extract="$work/b" --preserve "$copy" >/dev/null
-            sudo diff -r --no-dereference "$work/a" "$work/b" > "$work/$name.diff" \
-              || { echo "::error::the copy of $name holds other files"; head -50 "$work/$name.diff"; failed=1; }
-            (cd "$work/a" && sudo find . -printf '%p %m %U %G %y %l\n' | sort) > "$work/$name.a.txt"
-            (cd "$work/b" && sudo find . -printf '%p %m %U %G %y %l\n' | sort) > "$work/$name.b.txt"
-            diff "$work/$name.a.txt" "$work/$name.b.txt" | head -50 \
-              && cmp -s "$work/$name.a.txt" "$work/$name.b.txt" \
-              || { echo "::error::the copy of $name has other modes, owners or links"; failed=1; }
-            echo "$name: $(wc -l < "$work/$name.a.txt") entries"
-            sudo rm -rf "$work/a" "$work/b" "$work/$name.original.img" "$copy"
-            echo "::endgroup::"
+          # The copies a host makes today, and those of the disk that comes in pieces.
+          for layout in "" pieces; do
+            subsystems/dsa/target/release/dsa-release direct-mapped-partitions subsystems/dsa/target/image/*/ "$work" $layout
+            for copy in "$work"/*.copy.img; do
+              name="$(basename "$copy" .copy.img)"
+              echo "::group::$name"
+              ls -l "$work/$name.original.img" "$copy"
+              fsck.erofs "$copy" || { echo "::error::fsck.erofs refuses the copy of $name"; failed=1; }
+              sudo fsck.erofs --extract="$work/a" --preserve "$work/$name.original.img" >/dev/null
+              sudo fsck.erofs --extract="$work/b" --preserve "$copy" >/dev/null
+              sudo diff -r --no-dereference "$work/a" "$work/b" > "$work/$name.diff" \
+                || { echo "::error::the copy of $name holds other files"; head -50 "$work/$name.diff"; failed=1; }
+              (cd "$work/a" && sudo find . -printf '%p %m %U %G %y %l\n' | sort) > "$work/$name.a.txt"
+              (cd "$work/b" && sudo find . -printf '%p %m %U %G %y %l\n' | sort) > "$work/$name.b.txt"
+              diff "$work/$name.a.txt" "$work/$name.b.txt" | head -50 \
+                && cmp -s "$work/$name.a.txt" "$work/$name.b.txt" \
+                || { echo "::error::the copy of $name has other modes, owners or links"; failed=1; }
+              echo "$name: $(wc -l < "$work/$name.a.txt") entries"
+              sudo rm -rf "$work/a" "$work/b" "$work/$name.original.img" "$copy"
+              echo "::endgroup::"
+            done
           done
           sudo rm -rf "$work"
           exit $failed
+
+      # The system's disk as it is to be published to come in pieces, which no release has yet: what the
+      # host makes of the bundles is the disk they were made from, to the byte.
+      - name: Publish the system's disk in pieces and make it again
+        run: |
+          image="$(echo subsystems/dsa/target/image/*/)"
+          if ! jq -e .direct_mapped "$image/image.json" > /dev/null; then
+            echo "::notice::the image declares no direct-mapped mode, so it has no disk that comes in pieces"
+            exit 0
+          fi
+          (cd subsystems/dsa && cargo build -q --release -p dsa-host-core --bin dsa-release)
+          work=/mnt/pieces-check
+          sudo rm -rf "$work"
+          sudo install -d -o "$USER" "$work"
+          tool=subsystems/dsa/target/release/dsa-release
+          before="$(sha256sum "$image/system.vhdx" "$image/image.json")"
+          "$tool" disk-in-pieces "$image" "$work/disk.img"
+          uv run subsystems/dsa/guest/image/pack-pieces.py "$work/disk.img" "$work/system.pieces" "$work/system.pieces.index" \
+            | tee "$work/sizes.txt"
+          "$tool" disk-from-pieces "$work/system.pieces.index" "$work/system.pieces" "$work/again.img"
+          cmp "$work/disk.img" "$work/again.img"
+          # GitHub takes files of less than 2 GiB.
+          [[ "$(stat -c %s "$work/system.pieces")" -lt 2147483648 ]] || { echo "::error::the file of bundles is too large for a release"; exit 1; }
+          # What hosts of today download is as it was.
+          [[ "$(sha256sum "$image/system.vhdx" "$image/image.json")" == "$before" ]] || { echo "::error::the image's own files changed"; exit 1; }
+          {
+            echo "### The system's disk in pieces (Android ${{ matrix.android }}, ${{ matrix.arch }})"
+            echo
+            sed 's/^/- /' "$work/sizes.txt"
+            echo "- system.vhdx: $(($(stat -c %s "$image/system.vhdx") / 1048576)) MiB"
+            echo "- room the disk takes with its holes: $(($(stat -c %b "$work/again.img") / 2048)) MiB"
+          } >> "$GITHUB_STEP_SUMMARY"
+          sudo rm -rf "$work"
 
       # Runs on every image, the one from the cache too.
       - name: Check the image

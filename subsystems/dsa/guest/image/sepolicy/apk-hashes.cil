@@ -1,0 +1,29 @@
+; Desktop Subsystem for Android (DSA)
+; The hashes of the image's own apps, as the network watchlist service's cache
+; (dsa-watchlist.rc). init makes /dev/dsa_apk_hashes, a tmpfs folder vendor_file_contexts labels
+; dsa_apk_hashes_file, and links /data/system/file_hash_cache to the file in it, which the
+; platform's policy lets it do. dsa-channeld --apk-hashes writes the file, and system_server, whose
+; cache it is, reads it and writes it anew as it adds the user's apps. Nothing else reaches it.
+(type dsa_apk_hashes_file)
+(roletype object_r dsa_apk_hashes_file)
+(typeattributeset file_type (dsa_apk_hashes_file))
+(allow dsa_apk_hashes_file tmpfs (filesystem (associate)))
+(allow init dsa_apk_hashes_file (dir (create search getattr setattr open read write add_name relabelto)))
+(allow dsa_channeld dsa_apk_hashes_file (dir (search getattr write add_name remove_name)))
+(allow dsa_channeld dsa_apk_hashes_file (file (create read write open getattr rename unlink)))
+(allow system_server dsa_apk_hashes_file (dir (search getattr write add_name)))
+(allow system_server dsa_apk_hashes_file (file (create read write open getattr map)))
+
+; What the daemon looks at to tell whether a file is the image's own: the size and time of each app
+; (none is opened), apexd's list of the active APEXes, and whether an add-on image under /mnt has
+; a file of the same path.
+(allow dsa_channeld device (dir (search)))
+(allow dsa_channeld apex_mnt_dir (dir (search getattr)))
+(allow dsa_channeld apex_info_file (file (read open getattr)))
+(allow dsa_channeld tmpfs (dir (search getattr)))
+(allow dsa_channeld system_file (dir (search getattr)))
+(allow dsa_channeld system_file (file (read open getattr)))
+(allow dsa_channeld vendor_app_file (dir (search getattr)))
+(allow dsa_channeld vendor_app_file (file (getattr)))
+(allow dsa_channeld vendor_overlay_file (dir (search getattr)))
+(allow dsa_channeld vendor_overlay_file (file (getattr)))

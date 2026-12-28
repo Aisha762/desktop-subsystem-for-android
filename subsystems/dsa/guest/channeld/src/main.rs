@@ -3,6 +3,7 @@
 //!     dsa-channeld [--bootconfig <path>]
 //!     dsa-channeld --keymint-key
 //!     dsa-channeld --cacerts-setup
+//!     dsa-channeld --apk-hashes
 //!     dsa-channeld --memory-report
 //!     dsa-channeld --page-cache-files
 //!     dsa-channeld --data-itable
@@ -17,6 +18,8 @@
 //! With `--keymint-key` it only fetches KeyMint's root key from the host and exits. With
 //! `--cacerts-setup` it only copies Android's system certificates into the folders init binds
 //! over them, so the host's roots can be added beside them later, and exits.
+//! With `--apk-hashes` it only writes the hashes of the image's own apps where Android's
+//! network watchlist looks for them (`apk_hashes`), and exits.
 //! With `--memory-report` it only writes what the guest kernel's memory is made of (as root,
 //! when the shell asks) and exits. With `--page-cache-files`, which the memory report runs, it
 //! only writes to standard output what the page cache holds of each file and loop device, and
@@ -730,6 +733,9 @@ mod daemon {
             // A folder that could not be copied is not there, so init's bind of it fails and
             // Android's own folder stays in use.
             return 0;
+        }
+        if std::env::args().nth(1).as_deref() == Some(dsa_guest_channeld::apk_hashes::MODE) {
+            return dsa_guest_channeld::apk_hashes::run(&say_line);
         }
         if std::env::args().nth(1).as_deref() == Some(dsa_guest_channeld::ext4_groups::MODE) {
             use dsa_guest_channeld::ext4_groups::{self, system::Device};

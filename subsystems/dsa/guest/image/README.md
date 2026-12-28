@@ -14,6 +14,7 @@ default is x86_64. The arm64 guest runs no 32-bit ARM code, because the target h
 | `pack-keys.sh`, `unpack-keys.sh` | Split the key set into repository secrets and put it back |
 | `make-image.py` | Changes, re-signs and lays out the image |
 | `check-image.py` | Checks a made image |
+| `pack-pieces.py` | Makes the file of bundles and the index that the system disk is to be published as when it comes in pieces. No release has them yet: the Image test makes them, has `dsa-release` make the disk from them again and compares the two |
 | `fstab.dsa` | What the mount table is made from: `make-image.py` makes `fstab.dsa_hosted` of it (the logical partitions with `dax=always` and without dm-verity, and `/data` as the kernel's `hosted_data`). The image does not carry this file |
 | `dsa-power-off.rc` | Has the kernel shut Android down, /data unmounted, when the host asks it to end |
 | `dsa-console.rc` | Quiets the kernel's console once boot completes, so it carries only the kernel's early boot and a panic |
@@ -24,6 +25,7 @@ default is x86_64. The arm64 guest runs no 32-bit ARM code, because the target h
 | `dsa-channeld.rc` | The service that runs the control channel daemon, and the trigger that drops the guest's caches when it asks |
 | `dsa-keymint-key.rc` | Makes the tmpfs folder for KeyMint's root key and starts the daemon's mode that fetches it from the host, on init |
 | `dsa-cacerts.rc` | Binds tmpfs copies of Android's system certificate folders over the originals before the zygote starts, so the daemon can add the root certificates the host added beside Android's |
+| `dsa-watchlist.rc` | Puts the hashes of the image's own apps where Android's network watchlist service looks for them, in place of any older ones, so it does not read every app |
 | `dsa-memory.rc` | Tunes the kernel's memory settings, keeps the base device's zram off, and hands the kernel's drivers the memory the host shares |
 | `dsa-display.rc` | Starts SurfaceFlinger, and so every app, at the density the boot names (the user's main monitor's) |
 | `dsa-channel-manifest.xml` | The vendor manifest entry declaring the daemon's binder service |
@@ -529,6 +531,26 @@ aapt2 from the Android SDK's build-tools for the system screen overlays.
   and the agent then has the running apps forget the trust anchors they looked up.
   `cacerts.cil` labels the folder `dsa_cacerts_file`, which only the daemon writes and every
   domain reads; `check-image.py` refuses an image that lets any other domain write it.
+- Android's network watchlist service reports the SHA-256 of every app's APK once a day, and at once
+  on a new `/data`, and reads each app whole for it: some 500 MiB of the system's disk. The image
+  turns on the service's own cache (`config_watchlistUseFileHashesCache`) and fills it. Android 16
+  and 17 have the same one: `/data/system/file_hash_cache`, with `<path>,<ctime in seconds>,<SHA-256
+  in hex>` a line. Android believes a line as long as the file's ctime is that one, and the files of
+  every image have the same times, so a line of another image's file would be believed too. So:
+  - `make-image.py` makes the table `/system/etc/dsa/apk-hashes` (hash, size and path) of the very
+    files it builds the partitions from, after they are signed, and of the apps in the APEXes. It
+    compares the built partitions with it, and `check-image.py` refuses a table that is not of the
+    image's own files and APEXes.
+  - The cache is in the tmpfs folder `/dev/dsa_apk_hashes`, so none outlives a boot.
+    `dsa-watchlist.rc` first removes whatever is at Android's path, then links it there, and
+    `dsa-channeld --apk-hashes` writes it from the table. The zygote does not wait for it. init waits
+    in the stage that loads the network's BPF programs, which `system_server` waits for before it
+    runs any code, so the cache is whole by then.
+  - An app gets a line only if the file at its path is the image's: nothing is laid over it (the
+    Google apps, telephony), its APEX is the one the image shipped and not an update, and its size is
+    the table's. Android reads the others itself, and every app the user installed, as before.
+  `apk-hashes.cil` labels the folder `dsa_apk_hashes_file` (system's, mode 0700, the file 0600), which
+  only the daemon and `system_server` reach.
 - The published kernel modules are dropped. They belong to Google's kernel; DSA boots its
   own kernel with the drivers built in.
 - `fstab.dsa_hosted`, made from `fstab.dsa`, replaces the mount table. Every partition is found by its name

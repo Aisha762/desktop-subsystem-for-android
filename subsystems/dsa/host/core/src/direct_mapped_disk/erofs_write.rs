@@ -12,9 +12,18 @@
 //!                      in the order a walk of the tree first meets them; nid 0 is unused
 //! after them           each inode's data in the same order, block aligned
 //! ```
+//!
+//! For a disk that comes in pieces ([`Layout::Pieces`]) the data of each file as long as a piece or
+//! longer begins with a piece. Then a file that changed its size moves only the few files up to the
+//! next such one, and an update brings only their pieces: when the data follows on as above, one block
+//! more in one file changes every piece after it. What is left free before such a file goes to small
+//! files that come soon after it in the walk. A piece is the least that a host's disk gives back, so
+//! what still stays free takes room there as soon as the rest of its piece does.
 
 use std::collections::HashMap;
 use std::io::Write;
+
+use dsx_files::pieces::PIECE;
 
 use super::erofs_read::{
     Entry, Inode, Reader, Xattr, BLOCK, BLOCK_BITS, MAGIC, SUPERBLOCK_OFFSET, S_IFBLK, S_IFCHR,
@@ -24,6 +33,18 @@ use super::erofs_read::{
 const EXTENDED_INODE: u64 = 64;
 const SLOT: u64 = 32;
 const TYPE_FOLDER: u8 = 2;
+/// How many of the next small files are looked at to fill what is free before a long one. With more,
+/// less stays free, and a file that changed moves files farther away.
+const NEAR: usize = 32;
+
+/// Where the files' data goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// One file after the other.
+    Packed,
+    /// Each long file from the start of a piece on, in a file system that begins `within` bytes into one.
+    Pieces { within: u64 },
+}
 
 struct Node {
     inode: Inode,
@@ -33,11 +54,15 @@ struct Node {
     /// The data's size in the copy and its first block (0 for none).
     size: u64,
     block: u32,
+    /// How many bytes stay free before it.
+    gap: u64,
 }
 
 /// The layout of the copy of one file system.
 pub struct Plan {
     nodes: Vec<Node>,
+    /// The inodes in the order that their data is in.
+    order: Vec<usize>,
     root: u64,
     meta_blocks: u64,
     total_blocks: u64,
@@ -72,8 +97,50 @@ fn xattr_body(xattrs: &[Xattr]) -> Vec<u8> {
     body
 }
 
+/// The order for files of `blocks` blocks each whose data begins at the block `first`, and how many blocks
+/// stay free before each.
+fn arrange(blocks: &[u64], first: u64, layout: Layout) -> Vec<(usize, u64)> {
+    let Layout::Pieces { within } = layout else {
+        return (0..blocks.len()).map(|index| (index, 0)).collect();
+    };
+    let piece = PIECE / BLOCK;
+    let mut order = Vec::with_capacity(blocks.len());
+    let mut is_placed = vec![false; blocks.len()];
+    let mut at = first + within / BLOCK;
+    for index in 0..blocks.len() {
+        if is_placed[index] {
+            continue;
+        }
+        let mut free = 0;
+        if blocks[index] >= piece {
+            free = at.next_multiple_of(piece) - at;
+            let is_small =
+                |later: &usize| !is_placed[*later] && (1..piece).contains(&blocks[*later]);
+            let near: Vec<usize> = match free {
+                0 => Vec::new(),
+                _ => (index + 1..blocks.len())
+                    .filter(is_small)
+                    .take(NEAR)
+                    .collect(),
+            };
+            for small in near {
+                if blocks[small] <= free {
+                    order.push((small, 0));
+                    is_placed[small] = true;
+                    free -= blocks[small];
+                    at += blocks[small];
+                }
+            }
+        }
+        order.push((index, free));
+        is_placed[index] = true;
+        at += free + blocks[index];
+    }
+    order
+}
+
 /// Lays out the copy of the file system `reader` reads.
-pub fn plan(reader: &mut Reader) -> Result<Plan, String> {
+pub fn plan(reader: &mut Reader, layout: Layout) -> Result<Plan, String> {
     let root_nid = reader.sb.root_nid;
     let mut index_of: HashMap<u64, usize> = HashMap::new();
     let mut nodes: Vec<Node> = Vec::new();
@@ -110,6 +177,7 @@ pub fn plan(reader: &mut Reader) -> Result<Plan, String> {
             nid: 0,
             size: 0,
             block: 0,
+            gap: 0,
         });
         listings.push(listing);
         parents.push(if nid == root_nid { index } else { parent });
@@ -170,8 +238,12 @@ pub fn plan(reader: &mut Reader) -> Result<Plan, String> {
         }
     }
     let mut block = 1 + meta_blocks;
-    for node in &mut nodes {
-        let blocks = node.size.div_ceil(BLOCK);
+    let each: Vec<u64> = nodes.iter().map(|n| n.size.div_ceil(BLOCK)).collect();
+    let order = arrange(&each, block, layout);
+    for &(index, free) in &order {
+        let (node, blocks) = (&mut nodes[index], each[index]);
+        node.gap = free * BLOCK;
+        block += free;
         node.block = if blocks == 0 { 0 } else { block as u32 };
         block += blocks;
         if block > u64::from(u32::MAX) {
@@ -180,6 +252,7 @@ pub fn plan(reader: &mut Reader) -> Result<Plan, String> {
     }
     Ok(Plan {
         nodes,
+        order: order.into_iter().map(|(index, _)| index).collect(),
         root,
         meta_blocks,
         total_blocks: block,
@@ -248,7 +321,7 @@ fn inode_bytes(node: &Node, ino: u32) -> Vec<u8> {
 /// A stretch of the copy that is written apart from the others: whole files, one after the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stretch {
-    /// Which of the inodes' data it holds.
+    /// Which inodes' data it holds, as places in the plan's order.
     nodes: std::ops::Range<usize>,
     /// Where it is in the copy, and how long it is.
     pub offset: u64,
@@ -265,7 +338,7 @@ impl Plan {
             offset: 0,
             len: (1 + self.meta_blocks) * BLOCK,
         };
-        for (index, node) in self.nodes.iter().enumerate() {
+        for (index, node) in self.order.iter().map(|&i| &self.nodes[i]).enumerate() {
             if now.len >= least {
                 let offset = now.offset + now.len;
                 stretches.push(now);
@@ -276,7 +349,7 @@ impl Plan {
                 };
             }
             now.nodes.end = index + 1;
-            now.len += node.size.div_ceil(BLOCK) * BLOCK;
+            now.len += node.gap + node.size.div_ceil(BLOCK) * BLOCK;
         }
         stretches.push(now);
         stretches
@@ -308,7 +381,8 @@ pub fn write_stretch(
     if stretch.offset == 0 {
         write_head(plan, out)?;
     }
-    write_nodes(reader, &plan.nodes[stretch.nodes.clone()], out, stop)
+    let nodes = plan.order[stretch.nodes.clone()].iter();
+    write_nodes(reader, nodes.map(|&index| &plan.nodes[index]), out, stop)
 }
 
 /// Writes what is before the files' data: the superblock and the inodes.
@@ -327,10 +401,10 @@ fn write_head(plan: &Plan, out: &mut dyn Write) -> Result<(), String> {
     out.write_all(&meta).map_err(io)
 }
 
-/// Writes the data of `nodes`, each up to a whole block.
-fn write_nodes(
+/// Writes the data of `nodes`, each up to a whole block, and what is free before it as zeros.
+fn write_nodes<'a>(
     reader: &mut Reader,
-    nodes: &[Node],
+    nodes: impl Iterator<Item = &'a Node>,
     out: &mut dyn Write,
     stop: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -339,6 +413,7 @@ fn write_nodes(
         if stop() {
             return Err("stopped".into());
         }
+        out.write_all(&vec![0u8; node.gap as usize]).map_err(io)?;
         let mut written = 0u64;
         if let Some(entries) = &node.entries {
             let data = folder_data(entries);
