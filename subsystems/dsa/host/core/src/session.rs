@@ -1087,6 +1087,8 @@ struct Shared {
     /// The user's folders that are shared, where a program of theirs holds them
     /// ([`Session::share_held_folders`]).
     held_folders: Mutex<Option<Arc<HeldFolders>>>,
+    /// What the user is told by their window manager, as this runs in no session of theirs.
+    notices: Arc<dsx_window::notice_board::Board>,
     /// What the guest was last told of the shared folders. Held while it is told, so what is older
     /// never comes last.
     telling_folders: Mutex<Option<Body>>,
@@ -2188,6 +2190,7 @@ impl Session {
             shares_at: Mutex::new(None),
             kernel_shares: Mutex::new(None),
             held_folders: Mutex::new(None),
+            notices: Arc::default(),
             telling_folders: Mutex::new(None),
             device_name: Mutex::new(None),
             first_boot: Mutex::new(None),
@@ -2578,6 +2581,11 @@ impl Session {
         let now = &self.shared;
         *now.held_folders.lock().unwrap_or_else(|e| e.into_inner()) = Some(held);
         *now.shares_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(location);
+    }
+
+    /// Where what the user is told about their Android is kept, for their window manager to show.
+    pub fn notices(&self) -> Arc<dsx_window::notice_board::Board> {
+        Arc::clone(&self.shared.notices)
     }
 
     /// The user's folders that a program of theirs holds, on a host where one does.
