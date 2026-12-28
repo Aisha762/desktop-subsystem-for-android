@@ -12729,7 +12729,7 @@ class AppHashesImageTests(KeyMintKeyImageTests):
     def test_nfr2_no_cache_of_another_image_stays_in_place(self):
         script = (self.HERE / "dsa-watchlist.rc").read_text()
         early = self._block(script, "on post-fs-data\n")
-        late = self._block(script, "on dsa-before-zygote\n")
+        late = self._block(script, "on load-bpf-programs\n")
         self.assertEqual(early + late, [line.strip() for line in make_image.WATCHLIST_SCRIPT])
         # What an older image left goes before anything else is done, whatever becomes of the rest.
         self.assertEqual(early[1], "rm /data/system/file_hash_cache")
@@ -12746,7 +12746,7 @@ class AppHashesImageTests(KeyMintKeyImageTests):
             self.assertIn(line, source)
         self.assertIs(make_image.FRAMEWORK_OVERLAY_BOOLEANS["config_watchlistUseFileHashesCache"], True)
 
-    def test_nfr2_the_cache_is_ready_before_the_zygote_in_every_android_release_and_processor(self):
+    def test_nfr2_the_cache_is_ready_before_system_server_in_every_android_release_and_processor(self):
         supported = json.loads((Path(make_image.__file__).parents[2] / "android-versions.json").read_text())
         late_inits = HostCertificatesImageTests.LATE_INIT_BY_ANDROID
         self.assertEqual(sorted(late_inits), sorted(str(m) for m in supported["supported_majors"]))
@@ -12756,12 +12756,22 @@ class AppHashesImageTests(KeyMintKeyImageTests):
                 with self.subTest(android=android, arch=arch):
                     make_image.use_arch(arch)
                     self.addCleanup(make_image.use_arch, make_image.DEFAULT_ARCH)
+                    # The zygote starts first, and system_server waits for the last of these.
                     ordered = make_image.with_zygote_first(late_init, True)
                     late = dict(make_image.rc_sections(ordered))["on late-init"]
-                    steps = [f"trigger {name}" for name in ("post-fs-data", make_image.BEFORE_ZYGOTE, "zygote-start")]
+                    steps = ["trigger zygote-start", "trigger load-bpf-programs", "trigger dsa-network-programs"]
                     self.assertEqual([command for command in late if command in steps], steps)
-                    self.assertEqual(make_image.watchlist_problems(
-                        self._zip({**files, make_image.INIT_RC: ordered.encode()})), [])
+                    # A framework whose system_server does not wait has the programs before its zygote.
+                    plain = make_image.with_zygote_first(late_init, False)
+                    for text in (ordered, plain):
+                        self.assertEqual(make_image.watchlist_problems(
+                            self._zip({**files, make_image.INIT_RC: text.encode()})), [])
+                    # The programs after the zygote, with nothing that system_server waits for.
+                    unsaid = ordered.replace("    trigger dsa-network-programs\n", "")
+                    problems = make_image.watchlist_problems(
+                        self._zip({**files, make_image.INIT_RC: unsaid.encode()}))
+                    self.assertEqual(len(problems), 1, problems)
+                    self.assertIn("before system_server runs", problems[0])
 
     def test_nfr2_only_the_daemon_and_system_server_write_the_hashes(self):
         files = self._files()

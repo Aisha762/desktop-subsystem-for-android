@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-/// The command line mode init runs before the zygote starts.
+/// The command line mode init runs once in each boot, before system_server runs.
 pub const MODE: &str = "--apk-hashes";
 
 /// The image's table: `<SHA-256 in hex> <size> <path>` a line.

@@ -6424,7 +6424,8 @@ WATCHLIST_SCRIPT = [
     f"    symlink {APK_HASHES_DIR}/file_hash_cache {WATCHLIST_CACHE}",
     "    setprop init.svc.dsa_apk_hashes stopped",
     "    start dsa_apk_hashes",
-    "on dsa-before-zygote",
+    # Not before the zygote, which does not need it: system_server waits for this stage's programs.
+    "on load-bpf-programs",
     "    wait_for_prop init.svc.dsa_apk_hashes stopped",
 ]
 # The agent: a privileged app in system_ext, signed with the platform key, which reports
@@ -8112,8 +8113,8 @@ def built_apk_problems(partition, table, built):
 def watchlist_problems(z):
     """Returns what the signed target_files `z` lacks for the hashes of the image's own apps: the
     table, a row in it that is not of the file the image has, the service that makes the network
-    watchlist's cache of it, the script that puts the cache in place of an older one before the
-    zygote starts, the folder's label, and the policy that lets only the daemon and system_server
+    watchlist's cache of it, the script that puts the cache in place of an older one before
+    system_server runs, the folder's label, and the policy that lets only the daemon and system_server
     write it."""
     names, read = z.namelist(), z.read
     problems = []
@@ -8138,6 +8139,14 @@ def watchlist_problems(z):
         for over in (GAPPS_RC, CELLULAR_RC):
             if over in names and over > WATCHLIST_RC:
                 problems.append(f"{WATCHLIST_RC} runs before {over} lays its apps over the image's")
+        if INIT_RC in names:
+            late = dict(rc_sections(read(INIT_RC).decode(errors="replace"))).get("on late-init", [])
+            # What system_server cannot run before: the word it waits for, or its own zygote.
+            let = f"trigger {NETWORK_PROGRAMS_TRIGGER}"
+            order = ["trigger post-fs-data", NETWORK_PROGRAMS_LOADS[0], let if let in late else "trigger zygote-start"]
+            if [command for command in late if command in order] != order:
+                problems.append(f"{INIT_RC} does not run {', '.join(order)} in that order, which {WATCHLIST_RC} "
+                                "counts on to have the hashes there before system_server runs")
     contexts = (read("VENDOR/etc/selinux/vendor_file_contexts").decode().splitlines()
                 if "VENDOR/etc/selinux/vendor_file_contexts" in names else [])
     if APK_HASHES_CONTEXT not in contexts:

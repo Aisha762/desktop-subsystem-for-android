@@ -263,7 +263,7 @@ service dsa_cacerts_setup /vendor/bin/dsa-channeld --cacerts-setup
 
 # The hashes of the image's own apps, written where Android's network watchlist service looks for
 # them, so it does not read every app for its report. dsa-watchlist.rc runs it once, at
-# post-fs-data, before the zygote starts. It runs as the system user, which owns the folder and
+# post-fs-data, and system_server starts after it has ended. It runs as the system user, which owns the folder and
 # whose system_server reads the file, in the daemon's domain (sepolicy/apk-hashes.cil).
 service dsa_apk_hashes /vendor/bin/dsa-channeld --apk-hashes
     user system

@@ -535,7 +535,9 @@ aapt2 from the Android SDK's build-tools for the system screen overlays.
     image's own files and APEXes.
   - The cache is in the tmpfs folder `/dev/dsa_apk_hashes`, so none outlives a boot.
     `dsa-watchlist.rc` first removes whatever is at Android's path, then links it there, and
-    `dsa-channeld --apk-hashes` writes it from the table before the zygote starts.
+    `dsa-channeld --apk-hashes` writes it from the table. The zygote does not wait for it. init waits
+    in the stage that loads the network's BPF programs, which `system_server` waits for before it
+    runs any code, so the cache is whole by then.
   - An app gets a line only if the file at its path is the image's: nothing is laid over it (the
     Google apps, telephony), its APEX is the one the image shipped and not an update, and its size is
     the table's. Android reads the others itself, and every app the user installed, as before.

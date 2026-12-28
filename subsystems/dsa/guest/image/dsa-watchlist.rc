@@ -14,10 +14,17 @@
 # It starts once apexd has mounted the APEXes and the Google apps and telephony are laid over the
 # system: init reads the scripts of this folder by name and runs one trigger's actions in that
 # order, so this script's name comes after dsa-gapps.rc and dsa-cellular.rc. It looks at the size
-# and time of some hundred files and reads none of them, and is waited for before the zygote
-# starts, so the cache is there before system_server reads it. The wait ends in every case, as
-# dsa-cacerts.rc says of its own: init says nothing of a service it cannot start, so "stopped" is
-# said first. Without the cache Android reads the apps, as it does on a phone.
+# and time of some hundred files and reads none of them.
+#
+# The zygote does not wait for it: only system_server reads the cache. late-init starts the zygote
+# and then loads the network's BPF programs, and system_server runs none of its code until init
+# has said that those are in place (vendor.dsa.network_programs, make-image.py). The wait is in the
+# stage of that load, so the cache is whole before system_server begins, and the stage takes longer
+# than this does. In an image whose system_server does not wait for the programs, late-init loads
+# them before it starts the zygote, and the wait comes before system_server all the same. The file
+# also gets its name only once it is whole. The wait ends in every case, as dsa-cacerts.rc says of
+# its own: init says nothing of a service it cannot start, so "stopped" is said first. Without the
+# cache Android reads the apps, as it does on a phone.
 on post-fs-data
     rm /data/system/file_hash_cache
     mkdir /dev/dsa_apk_hashes 0700 system system
@@ -25,5 +32,5 @@ on post-fs-data
     setprop init.svc.dsa_apk_hashes stopped
     start dsa_apk_hashes
 
-on dsa-before-zygote
+on load-bpf-programs
     wait_for_prop init.svc.dsa_apk_hashes stopped
