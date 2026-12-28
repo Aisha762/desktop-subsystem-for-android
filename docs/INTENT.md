@@ -656,6 +656,10 @@ Windows에서 안드로이드를 띄우는 일은 사용자의 프로그램으�
 ### D34. DSA와 DSX, 두 저장소와 함께 쓰는 core
 
 - 결정(2026-12-13 소유자): DSA 저장소는 안드로이드 사용자를 위한 곳이고, 다른 게스트(Linux의 DSL, Windows의 DSW, Apple 시스템의 DSG)는 DSX 저장소(`thisisthepy/desktop-subsystem-for-everything`)가 맡는다. 두 사용자층이 달라서 이슈와 PR을 섞지 않는다. DSA의 이슈와 PR은 DSA에서 푼다.
+- 결정(2026-12-29 소유자): DSA는 안드로이드만 쓸 사람을 위한 제품이다. Linux도 쓰는 사람은 DSX에서 DSL을 설치하고 거기에 안드로이드를 DE로 더해, Linux 커널 하나를 공유한다(DSX INTENT D26).
+  - DSA의 코드를 DSX로 복사하지 않는다. DSA의 릴리스가 안드로이드의 이미지와 호스트 프로그램을 묶음으로 내고, DSX는 정해 둔 판을 받아 설치한다.
+  - 그러려면 DSA의 호스트 프로그램이 자기 커널을 켜는 대신 이미 도는 DSL 커널에 붙을 수 있어야 한다. 아직 만들지 않았다.
+  - DSA와 DSX는 트레이 아이콘을 공유하지 않는다. DSA의 아이콘은 지금 그대로다.
 
 |  | DSA | DSX |
 | --- | --- | --- |
@@ -672,7 +676,7 @@ Windows에서 안드로이드를 띄우는 일은 사용자의 프로그램으�
 | Linux | DSL | Windows, macOS, Linux, Android |
 | XNU (Darwin 커널 기반) | DSG (풀네임 없음, 내부 이름 Galápagos) | Windows, macOS, Linux |
 
-지원 판(2026-12-13 소유자): DSW는 26H2, DSL은 Ubuntu Server 24.04 LTS부터, DSG는 macOS 27을 지원한다.
+지원 판(2026-12-13 소유자): DSW는 26H2, DSL은 Ubuntu 24.04 LTS부터, DSG는 macOS 27을 지원한다. macOS, iPadOS, iOS는 DSG의 DE다(2026-12-29 소유자, DSX INTENT D14).
 
 DSW와 DSG는 약칭만 쓰고 풀네임을 두지 않는다. "Windows"는 Microsoft 상표라 제품 이름에 넣을 수 없고, "Darwin"은 소프트웨어 분야에 다른 회사의 등록 상표가 많기 때문이다. 설명 문장에서는 "runs apps built for Microsoft Windows"처럼 호환을 밝히고 상표 각주를 단다. 로고는 제품마다 따로 만든다.
 
