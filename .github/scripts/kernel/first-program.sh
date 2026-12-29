@@ -7,6 +7,8 @@
 #   first-program.sh again <output> <shared folder>: the run after one that the host ended at once,
 #     whose kernel was told to let the data's disk grow (hosted_disk_grows)
 #   first-program.sh inside <output>: a run in the host's container, on the folder of the first
+#   first-program.sh signals <output>: of a run on a host whose programs have the kernel's code in their
+#     compartments, that a program's own signals stay there
 #
 # and what a kernel that the host ends leaves, before `first` and before `again`:
 #
@@ -62,6 +64,23 @@ cut)
 torn)
   shared=$3
   dd if="$said/data.super" of="$shared/data.img" bs=4096 count=1 conv=notrunc status=none
+  ;;
+signals)
+  # x_fr33_a_signal_of_the_programs_own_is_handled_in_its_compartment: the kernel's process is asked for the
+  # registers of the program's thread only where the thread left, as for the first touch of its frame's pages.
+  awk '
+    /cost: a signal of its own, handled/ { found = 1; next }
+    found && /cost: \.\.\. for [0-9]+ memory:/ {
+      for (at = 1; at <= NF; at++) {
+        if ($at == "for") rounds = $(at + 1) + 0
+        if ($at == "saved" || $at == "loaded") asked += $(at + 1)
+      }
+      printf "%d signals had the host asked %d times for the registers\n", rounds, asked
+      seen = rounds > 0
+      exit
+    }
+    END { exit !seen || asked * 10 > rounds }
+  ' "$said" || { echo "the program's own signals leave its compartment, or were not counted" >&2; exit 1; }
   ;;
 left)
   shared=$3
